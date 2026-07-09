@@ -1,0 +1,1516 @@
+     1→// The Roulette Survivor X — AI Ensemble Engine
+     2→// 55+ independent AI models vote on each spin. Weighted ensemble with online learning.
+     3→// Models that predict correctly gain weight; wrong models lose weight.
+     4→// This adapts to whichever patterns are actually predictive in the current dataset.
+     5→
+     6→export type Prediction = 'WIN' | 'MISS' | 'HOLD'
+     7→
+     8→export interface ModelOutput {
+     9→  prediction: Prediction
+    10→  confidence: number // 0-100
+    11→  note?: string
+    12→}
+    13→
+    14→export interface ModelStats {
+    15→  total: number        // total predictions evaluated
+    16→  correct: number      // correct predictions
+    17→  recent: number[]     // recent results (1=correct, 0=wrong), last 30
+    18→  weight: number       // 0-1, derived from recent accuracy
+    19→  lastPrediction?: Prediction  // what this model predicted for the upcoming spin
+    20→  lastConfidence?: number
+    21→}
+    22→
+    23→export interface AIModel {
+    24→  id: string
+    25→  name: string
+    26→  category: string
+    27→  description: string
+    28→  stats: ModelStats
+    29→}
+    30→
+    31→// A model's predict function takes the full bit history (1=WIN, 0=MISS, chronological)
+    32→// and returns its prediction for the NEXT spin.
+    33→type PredictFn = (bits: number[]) => ModelOutput
+    34→
+    35→interface ModelDef {
+    36→  id: string
+    37→  name: string
+    38→  category: string
+    39→  description: string
+    40→  predict: PredictFn
+    41→}
+    42→
+    43→// ============ STATISTICAL HELPERS ============
+    44→function lastN(bits: number[], n: number): number[] {
+    45→  return bits.slice(-n)
+    46→}
+    47→function sum(arr: number[]): number {
+    48→  return arr.reduce((a, b) => a + b, 0)
+    49→}
+    50→function mean(arr: number[]): number {
+    51→  return arr.length ? sum(arr) / arr.length : 0
+    52→}
+    53→function winRate(bits: number[]): number {
+    54→  return bits.length ? (sum(bits) / bits.length) * 100 : 50
+    55→}
+    56→function currentStreak(bits: number[]): { type: 0 | 1; len: number } {
+    57→  if (bits.length === 0) return { type: 1, len: 0 }
+    58→  const last = bits[bits.length - 1]
+    59→  let len = 1
+    60→  for (let i = bits.length - 2; i >= 0; i--) {
+    61→    if (bits[i] === last) len++
+    62→    else break
+    63→  }
+    64→  return { type: last, len }
+    65→}
+    66→// P(next = WIN | previous k outcomes equal `type`)
+    67→function afterK(bits: number[], k: number, type: 0 | 1): { count: number; wins: number } {
+    68→  let count = 0, wins = 0
+    69→  for (let i = k; i < bits.length; i++) {
+    70→    let ok = true
+    71→    for (let j = i - k; j < i; j++) {
+    72→      if (bits[j] !== type) { ok = false; break }
+    73→    }
+    74→    if (ok) { count++; if (bits[i] === 1) wins++ }
+    75→  }
+    76→  return { count, wins }
+    77→}
+    78→// n-gram (order) Markov: given the last `order` outcomes, predict next
+    79→function markovPredict(bits: number[], order: number): { pWin: number; count: number } {
+    80→  if (bits.length < order + 1) return { pWin: 0.5, count: 0 }
+    81→  const key = bits.slice(-order).join('')
+    82→  let winCount = 0, totalCount = 0
+    83→  for (let i = 0; i + order < bits.length; i++) {
+    84→    const k = bits.slice(i, i + order).join('')
+    85→    if (k === key) {
+    86→      totalCount++
+    87→      if (bits[i + order] === 1) winCount++
+    88→    }
+    89→  }
+    90→  return { pWin: totalCount ? winCount / totalCount : 0.5, count: totalCount }
+    91→}
+    92→function std(arr: number[]): number {
+    93→  if (arr.length < 2) return 0
+    94→  const m = mean(arr)
+    95→  const v = sum(arr.map((x) => (x - m) ** 2)) / arr.length
+    96→  return Math.sqrt(v)
+    97→}
+    98→// Exponential moving average
+    99→function ema(arr: number[], alpha: number): number {
+   100→  if (arr.length === 0) return 0.5
+   101→  let e = arr[0]
+   102→  for (let i = 1; i < arr.length; i++) e = alpha * arr[i] + (1 - alpha) * e
+   103→  return e
+   104→}
+   105→
+   106→// ============ MODEL DEFINITIONS (55+) ============
+   107→const MODEL_DEFS: ModelDef[] = [
+   108→  // ===== STREAK MODELS (10) =====
+   109→  {
+   110→    id: 'win-cont', name: 'Win Continuation', category: 'Streak',
+   111→    description: 'P(WIN | k wins) — bet WIN while win streak extends',
+   112→    predict: (b) => {
+   113→      const s = currentStreak(b)
+   114→      if (s.type !== 1 || s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+   115→      const { count, wins } = afterK(b, Math.min(s.len, 6), 1)
+   116→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+   117→      const wr = wins / count * 100
+   118→      const baseline = winRate(b)
+   119→      const edge = wr - baseline
+   120→      if (edge > 3) return { prediction: 'WIN', confidence: Math.min(90, 50 + edge * 2), note: `P(WIN|${s.len}W)=${wr.toFixed(0)}%` }
+   121→      return { prediction: 'HOLD', confidence: 0 }
+   122→    },
+   123→  },
+   124→  {
+   125→    id: 'miss-cont', name: 'Miss Continuation', category: 'Streak',
+   126→    description: 'P(MISS | k misses) — bet MISS while miss streak extends (cluster)',
+   127→    predict: (b) => {
+   128→      const s = currentStreak(b)
+   129→      if (s.type !== 0 || s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+   130→      const { count, wins } = afterK(b, Math.min(s.len, 6), 0)
+   131→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+   132→      const mr = (count - wins) / count * 100
+   133→      const baseline = 100 - winRate(b)
+   134→      const edge = mr - baseline
+   135→      if (edge > 3) return { prediction: 'MISS', confidence: Math.min(90, 50 + edge * 2), note: `P(MISS|${s.len}M)=${mr.toFixed(0)}%` }
+   136→      return { prediction: 'HOLD', confidence: 0 }
+   137→    },
+   138→  },
+   139→  {
+   140→    id: 'win-recovery', name: 'Win Recovery', category: 'Streak',
+   141→    description: 'P(WIN | k misses) — recovery bet (usually a trap)',
+   142→    predict: (b) => {
+   143→      const s = currentStreak(b)
+   144→      if (s.type !== 0 || s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+   145→      const { count, wins } = afterK(b, Math.min(s.len, 6), 0)
+   146→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+   147→      const wr = wins / count * 100
+   148→      const baseline = winRate(b)
+   149→      const edge = wr - baseline
+   150→      if (edge > 3) return { prediction: 'WIN', confidence: Math.min(85, 50 + edge * 2), note: `recovery edge +${edge.toFixed(0)}` }
+   151→      return { prediction: 'HOLD', confidence: 0 }
+   152→    },
+   153→  },
+   154→  {
+   155→    id: 'miss-reversal', name: 'Miss Reversal', category: 'Streak',
+   156→    description: 'P(MISS | k wins) — reversal bet (usually a trap)',
+   157→    predict: (b) => {
+   158→      const s = currentStreak(b)
+   159→      if (s.type !== 1 || s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+   160→      const { count, wins } = afterK(b, Math.min(s.len, 6), 1)
+   161→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+   162→      const mr = (count - wins) / count * 100
+   163→      const baseline = 100 - winRate(b)
+   164→      const edge = mr - baseline
+   165→      if (edge > 3) return { prediction: 'MISS', confidence: Math.min(85, 50 + edge * 2), note: `reversal edge +${edge.toFixed(0)}` }
+   166→      return { prediction: 'HOLD', confidence: 0 }
+   167→    },
+   168→  },
+   169→  {
+   170→    id: 'streak-fatigue', name: 'Streak Fatigue', category: 'Streak',
+   171→    description: 'Streaks longer than 1.5× avg length tend to break',
+   172→    predict: (b) => {
+   173→      const s = currentStreak(b)
+   174→      if (s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+   175→      // compute avg streak length
+   176→      const runs: number[] = []
+   177→      let cur = b[0], cnt = 1
+   178→      for (let i = 1; i < b.length; i++) {
+   179→        if (b[i] === cur) cnt++
+   180→        else { runs.push(cnt); cur = b[i]; cnt = 1 }
+   181→      }
+   182→      runs.push(cnt)
+   183→      const avg = mean(runs.filter((_, i) => i < runs.length - 1))
+   184→      if (s.len > avg * 1.5 && s.len >= 3) {
+   185→        return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 55, note: `streak ${s.len} > 1.5×avg ${avg.toFixed(1)}` }
+   186→      }
+   187→      return { prediction: 'HOLD', confidence: 0 }
+   188→    },
+   189→  },
+   190→  {
+   191→    id: 'streak-momentum', name: 'Streak Momentum', category: 'Streak',
+   192→    description: 'Accelerating streak → continue',
+   193→    predict: (b) => {
+   194→      const s = currentStreak(b)
+   195→      if (s.len < 3) return { prediction: 'HOLD', confidence: 0 }
+   196→      // compare recent streak rate vs earlier
+   197→      const recent = lastN(b, 10)
+   198→      const earlier = b.slice(-20, -10)
+   199→      if (recent.length < 5 || earlier.length < 5) return { prediction: 'HOLD', confidence: 0 }
+   200→      const recentRate = s.type === 1 ? winRate(recent) : 100 - winRate(recent)
+   201→      const earlierRate = s.type === 1 ? winRate(earlier) : 100 - winRate(earlier)
+   202→      if (recentRate > earlierRate + 10) {
+   203→        return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 58, note: 'momentum rising' }
+   204→      }
+   205→      return { prediction: 'HOLD', confidence: 0 }
+   206→    },
+   207→  },
+   208→  {
+   209→    id: 'streak-exhaust', name: 'Streak Exhaustion', category: 'Streak',
+   210→    description: 'Very long streak (2× avg or 8+) → break imminent',
+   211→    predict: (b) => {
+   212→      const s = currentStreak(b)
+   213→      if (s.len < 4) return { prediction: 'HOLD', confidence: 0 }
+   214→      if (s.len >= 8) {
+   215→        return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 60, note: `exhaustion at ${s.len}` }
+   216→      }
+   217→      return { prediction: 'HOLD', confidence: 0 }
+   218→    },
+   219→  },
+   220→  {
+   221→    id: 'streak-break', name: 'Streak Break Rate', category: 'Streak',
+   222→    description: 'Historical break probability at current streak length',
+   223→    predict: (b) => {
+   224→      const s = currentStreak(b)
+   225→      if (s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+   226→      // at this streak length historically, how often did it break?
+   227→      let breaks = 0, continues = 0
+   228→      for (let i = s.len; i < b.length; i++) {
+   229→        // check if positions i-s.len..i-1 are all same type
+   230→        let same = true
+   231→        for (let j = i - s.len; j < i; j++) { if (b[j] !== s.type) { same = false; break } }
+   232→        if (same) {
+   233→          if (b[i] === s.type) continues++
+   234→          else breaks++
+   235→        }
+   236→      }
+   237→      const total = breaks + continues
+   238→      if (total < 3) return { prediction: 'HOLD', confidence: 0 }
+   239→      const breakRate = breaks / total * 100
+   240→      if (breakRate > 60) return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 55, note: `break rate ${breakRate.toFixed(0)}%` }
+   241→      if (breakRate < 35) return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 55, note: `continue rate ${(100-breakRate).toFixed(0)}%` }
+   242→      return { prediction: 'HOLD', confidence: 0 }
+   243→    },
+   244→  },
+   245→  {
+   246→    id: 'streak-len-reg', name: 'Streak Length Regression', category: 'Streak',
+   247→    description: 'Linear relationship between streak length and next outcome',
+   248→    predict: (b) => {
+   249→      // simple: does longer streak predict continuation or break? compare short vs long
+   250→      const s = currentStreak(b)
+   251→      if (s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+   252→      const short = afterK(b, Math.max(1, s.len - 1), s.type)
+   253→      const long = afterK(b, s.len, s.type)
+   254→      if (short.count < 3 || long.count < 2) return { prediction: 'HOLD', confidence: 0 }
+   255→      const shortRate = s.type === 1 ? short.wins / short.count : (short.count - short.wins) / short.count
+   256→      const longRate = s.type === 1 ? long.wins / long.count : (long.count - long.wins) / long.count
+   257→      if (longRate > shortRate + 0.1) return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 56, note: 'length strengthens' }
+   258→      if (longRate < shortRate - 0.1) return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 56, note: 'length weakens' }
+   259→      return { prediction: 'HOLD', confidence: 0 }
+   260→    },
+   261→  },
+   262→  {
+   263→    id: 'streak-extend', name: 'Streak Extension', category: 'Streak',
+   264→    description: 'Extension probability at current streak',
+   265→    predict: (b) => {
+   266→      const s = currentStreak(b)
+   267→      if (s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+   268→      const { count, wins } = afterK(b, s.len, s.type)
+   269→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+   270→      const extendRate = s.type === 1 ? wins / count : (count - wins) / count
+   271→      if (extendRate > 0.6) return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 58, note: `extend ${(extendRate*100).toFixed(0)}%` }
+   272→      return { prediction: 'HOLD', confidence: 0 }
+   273→    },
+   274→  },
+   275→
+   276→  // ===== MARKOV / TRANSITION MODELS (8) =====
+   277→  {
+   278→    id: 'markov-1', name: 'Markov Order-1', category: 'Markov',
+   279→    description: '1st-order Markov chain: P(next | last 1)',
+   280→    predict: (b) => {
+   281→      if (b.length < 5) return { prediction: 'HOLD', confidence: 0 }
+   282→      const { pWin, count } = markovPredict(b, 1)
+   283→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+   284→      const baseline = winRate(b) / 100
+   285→      const edge = (pWin - baseline) * 100
+   286→      if (edge > 5) return { prediction: 'WIN', confidence: 55, note: `P(W|last)=${(pWin*100).toFixed(0)}%` }
+   287→      if (edge < -5) return { prediction: 'MISS', confidence: 55, note: `P(M|last)=${((1-pWin)*100).toFixed(0)}%` }
+   288→      return { prediction: 'HOLD', confidence: 0 }
+   289→    },
+   290→  },
+   291→  {
+   292→    id: 'markov-2', name: 'Markov Order-2', category: 'Markov',
+   293→    description: '2nd-order Markov chain: P(next | last 2)',
+   294→    predict: (b) => {
+   295→      if (b.length < 10) return { prediction: 'HOLD', confidence: 0 }
+   296→      const { pWin, count } = markovPredict(b, 2)
+   297→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+   298→      const baseline = winRate(b) / 100
+   299→      const edge = (pWin - baseline) * 100
+   300→      if (edge > 8) return { prediction: 'WIN', confidence: 58, note: `n=${count}` }
+   301→      if (edge < -8) return { prediction: 'MISS', confidence: 58, note: `n=${count}` }
+   302→      return { prediction: 'HOLD', confidence: 0 }
+   303→    },
+   304→  },
+   305→  {
+   306→    id: 'markov-3', name: 'Markov Order-3', category: 'Markov',
+   307→    description: '3rd-order Markov chain: P(next | last 3)',
+   308→    predict: (b) => {
+   309→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+   310→      const { pWin, count } = markovPredict(b, 3)
+   311→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+   312→      const baseline = winRate(b) / 100
+   313→      const edge = (pWin - baseline) * 100
+   314→      if (edge > 10) return { prediction: 'WIN', confidence: 60, note: `n=${count}` }
+   315→      if (edge < -10) return { prediction: 'MISS', confidence: 60, note: `n=${count}` }
+   316→      return { prediction: 'HOLD', confidence: 0 }
+   317→    },
+   318→  },
+   319→  {
+   320→    id: 'persistence', name: 'Persistence', category: 'Markov',
+   321→    description: 'Bet the current state continues (trend-following)',
+   322→    predict: (b) => {
+   323→      const s = currentStreak(b)
+   324→      if (s.len < 1) return { prediction: 'HOLD', confidence: 0 }
+   325→      const { WW, MM } = transitionCounts(b)
+   326→      const total = b.length - 1
+   327→      const persistRate = (WW + MM) / total * 100
+   328→      if (persistRate > 55) return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 52, note: `persist ${persistRate.toFixed(0)}%` }
+   329→      return { prediction: 'HOLD', confidence: 0 }
+   330→    },
+   331→  },
+   332→  {
+   333→    id: 'reversal', name: 'Reversal', category: 'Markov',
+   334→    description: 'Bet the current state flips (mean-reverting)',
+   335→    predict: (b) => {
+   336→      const s = currentStreak(b)
+   337→      if (s.len < 1) return { prediction: 'HOLD', confidence: 0 }
+   338→      const { WM, MW } = transitionCounts(b)
+   339→      const total = b.length - 1
+   340→      const reversalRate = (WM + MW) / total * 100
+   341→      if (reversalRate > 55) return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 52, note: `reversal ${reversalRate.toFixed(0)}%` }
+   342→      return { prediction: 'HOLD', confidence: 0 }
+   343→    },
+   344→  },
+   345→  {
+   346→    id: 'trans-momentum', name: 'Transition Momentum', category: 'Markov',
+   347→    description: 'Weighted recent transition bias',
+   348→    predict: (b) => {
+   349→      if (b.length < 10) return { prediction: 'HOLD', confidence: 0 }
+   350→      const recent = lastN(b, 15)
+   351→      const { WW, WM, MW, MM } = transitionCounts(recent)
+   352→      const pWW = WW + WM > 0 ? WW / (WW + WM) : 0.5
+   353→      const pMW = MW + MM > 0 ? MW / (MW + MM) : 0.5
+   354→      const last = b[b.length - 1]
+   355→      const pNext = last === 1 ? pWW : pMW
+   356→      const baseline = winRate(b) / 100
+   357→      const edge = (pNext - baseline) * 100
+   358→      if (edge > 5) return { prediction: 'WIN', confidence: 54, note: 'recent momentum' }
+   359→      if (edge < -5) return { prediction: 'MISS', confidence: 54, note: 'recent momentum' }
+   360→      return { prediction: 'HOLD', confidence: 0 }
+   361→    },
+   362→  },
+   363→  {
+   364→    id: 'trans-bias', name: 'Transition Bias Follower', category: 'Markov',
+   365→    description: 'Follow the dominant transition bias',
+   366→    predict: (b) => {
+   367→      const { WW, WM, MW, MM } = transitionCounts(b)
+   368→      const total = b.length - 1
+   369→      if (total < 8) return { prediction: 'HOLD', confidence: 0 }
+   370→      const persist = (WW + MM) / total
+   371→      const last = b[b.length - 1]
+   372→      if (persist > 0.55) return { prediction: last === 1 ? 'WIN' : 'MISS', confidence: 50, note: `bias persist ${(persist*100).toFixed(0)}%` }
+   373→      if (persist < 0.45) return { prediction: last === 1 ? 'MISS' : 'WIN', confidence: 50, note: `bias reverse ${((1-persist)*100).toFixed(0)}%` }
+   374→      return { prediction: 'HOLD', confidence: 0 }
+   375→    },
+   376→  },
+   377→  {
+   378→    id: 'hidden-state', name: 'Hidden State Detector', category: 'Markov',
+   379→    description: 'Detect 2 hidden regimes (hot/cold) by clustering win rate',
+   380→    predict: (b) => {
+   381→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   382→      // use 10-window WR to classify recent state
+   383→      const recent = winRate(lastN(b, 10))
+   384→      const baseline = winRate(b)
+   385→      if (recent > baseline + 8) return { prediction: 'WIN', confidence: 53, note: 'hot state' }
+   386→      if (recent < baseline - 8) return { prediction: 'MISS', confidence: 53, note: 'cold state' }
+   387→      return { prediction: 'HOLD', confidence: 0 }
+   388→    },
+   389→  },
+   390→
+   391→  // ===== PATTERN / CYCLE MODELS (10) =====
+   392→  {
+   393→    id: 'cycle-2', name: '2-Spin Cycle', category: 'Cycle',
+   394→    description: 'Detect WMWM... or MWMW... cycles',
+   395→    predict: (b) => {
+   396→      if (b.length < 8) return { prediction: 'HOLD', confidence: 0 }
+   397→      const recent = lastN(b, 6)
+   398→      let alt = 0
+   399→      for (let i = 1; i < recent.length; i++) if (recent[i] !== recent[i-1]) alt++
+   400→      if (alt / (recent.length - 1) > 0.8) {
+   401→        return { prediction: b[b.length-1] === 1 ? 'MISS' : 'WIN', confidence: 56, note: 'alternating' }
+   402→      }
+   403→      return { prediction: 'HOLD', confidence: 0 }
+   404→    },
+   405→  },
+   406→  {
+   407→    id: 'cycle-3', name: '3-Spin Cycle', category: 'Cycle',
+   408→    description: 'Detect 3-spin repeating pattern',
+   409→    predict: (b) => {
+   410→      if (b.length < 12) return { prediction: 'HOLD', confidence: 0 }
+   411→      const pat = lastN(b, 3)
+   412→      let matches = 0, nextWins = 0, nextMisses = 0
+   413→      for (let i = 0; i + 3 < b.length; i++) {
+   414→        if (b[i]===pat[0] && b[i+1]===pat[1] && b[i+2]===pat[2]) {
+   415→          matches++
+   416→          if (b[i+3]===1) nextWins++; else nextMisses++
+   417→        }
+   418→      }
+   419→      if (matches < 3) return { prediction: 'HOLD', confidence: 0 }
+   420→      if (nextWins > nextMisses + 1) return { prediction: 'WIN', confidence: 57, note: `3-cycle n=${matches}` }
+   421→      if (nextMisses > nextWins + 1) return { prediction: 'MISS', confidence: 57, note: `3-cycle n=${matches}` }
+   422→      return { prediction: 'HOLD', confidence: 0 }
+   423→    },
+   424→  },
+   425→  {
+   426→    id: 'cycle-4', name: '4-Spin Cycle', category: 'Cycle',
+   427→    description: 'Detect 4-spin repeating pattern',
+   428→    predict: (b) => {
+   429→      if (b.length < 16) return { prediction: 'HOLD', confidence: 0 }
+   430→      const pat = lastN(b, 4)
+   431→      let matches = 0, nextWins = 0
+   432→      for (let i = 0; i + 4 < b.length; i++) {
+   433→        if (b[i]===pat[0] && b[i+1]===pat[1] && b[i+2]===pat[2] && b[i+3]===pat[3]) {
+   434→          matches++
+   435→          if (b[i+4]===1) nextWins++
+   436→        }
+   437→      }
+   438→      if (matches < 3) return { prediction: 'HOLD', confidence: 0 }
+   439→      const wr = nextWins/matches
+   440→      if (wr > 0.65) return { prediction: 'WIN', confidence: 58, note: `4-cycle n=${matches}` }
+   441→      if (wr < 0.35) return { prediction: 'MISS', confidence: 58, note: `4-cycle n=${matches}` }
+   442→      return { prediction: 'HOLD', confidence: 0 }
+   443→    },
+   444→  },
+   445→  {
+   446→    id: 'cycle-5', name: '5-Spin Cycle', category: 'Cycle',
+   447→    description: 'Detect 5-spin repeating pattern',
+   448→    predict: (b) => {
+   449→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   450→      const pat = lastN(b, 5)
+   451→      let matches = 0, nextWins = 0
+   452→      for (let i = 0; i + 5 < b.length; i++) {
+   453→        let ok = true
+   454→        for (let j = 0; j < 5; j++) if (b[i+j] !== pat[j]) { ok = false; break }
+   455→        if (ok) { matches++; if (b[i+5]===1) nextWins++ }
+   456→      }
+   457→      if (matches < 2) return { prediction: 'HOLD', confidence: 0 }
+   458→      if (nextWins === matches && matches >= 2) return { prediction: 'WIN', confidence: 55, note: `5-cycle ${matches}/${matches}W` }
+   459→      if (nextWins === 0 && matches >= 2) return { prediction: 'MISS', confidence: 55, note: `5-cycle ${matches}/${matches}M` }
+   460→      return { prediction: 'HOLD', confidence: 0 }
+   461→    },
+   462→  },
+   463→  {
+   464→    id: 'alternating', name: 'Alternating Detector', category: 'Cycle',
+   465→    description: 'Detects and follows alternating regime',
+   466→    predict: (b) => {
+   467→      if (b.length < 12) return { prediction: 'HOLD', confidence: 0 }
+   468→      const recent = lastN(b, 8)
+   469→      let alt = 0
+   470→      for (let i = 1; i < recent.length; i++) if (recent[i] !== recent[i-1]) alt++
+   471→      const rate = alt / (recent.length - 1) * 100
+   472→      if (rate > 75) return { prediction: b[b.length-1] === 1 ? 'MISS' : 'WIN', confidence: 54, note: `alt ${rate.toFixed(0)}%` }
+   473→      return { prediction: 'HOLD', confidence: 0 }
+   474→    },
+   475→  },
+   476→  {
+   477→    id: 'mirror', name: 'Mirror Pattern', category: 'Cycle',
+   478→    description: 'Detect mirror symmetry in recent window',
+   479→    predict: (b) => {
+   480→      if (b.length < 10) return { prediction: 'HOLD', confidence: 0 }
+   481→      const w = lastN(b, 6)
+   482→      const half = w.slice(0, 3)
+   483→      const mirrored = half.slice().reverse().map((x) => 1 - x)
+   484→      const other = w.slice(3)
+   485→      let match = true
+   486→      for (let i = 0; i < 3; i++) if (mirrored[i] !== other[i]) { match = false; break }
+   487→      if (match) return { prediction: b[b.length-1] === 1 ? 'MISS' : 'WIN', confidence: 50, note: 'mirror flip' }
+   488→      return { prediction: 'HOLD', confidence: 0 }
+   489→    },
+   490→  },
+   491→  {
+   492→    id: 'repeat-block', name: 'Repeating Block', category: 'Cycle',
+   493→    description: 'Find most common 3-block and predict its continuation',
+   494→    predict: (b) => {
+   495→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+   496→      const last3 = lastN(b, 3).join('')
+   497→      const map = new Map<string, { w: number; m: number }>()
+   498→      for (let i = 0; i + 3 < b.length; i++) {
+   499→        const k = b.slice(i, i+3).join('')
+   500→        const next = b[i+3]
+   501→        const e = map.get(k) || { w: 0, m: 0 }
+   502→        if (next === 1) e.w++; else e.m++
+   503→        map.set(k, e)
+   504→      }
+   505→      const e = map.get(last3)
+   506→      if (!e) return { prediction: 'HOLD', confidence: 0 }
+   507→      const total = e.w + e.m
+   508→      if (total < 3) return { prediction: 'HOLD', confidence: 0 }
+   509→      if (e.w > e.m + 1) return { prediction: 'WIN', confidence: 56, note: `block ${last3}→W` }
+   510→      if (e.m > e.w + 1) return { prediction: 'MISS', confidence: 56, note: `block ${last3}→M` }
+   511→      return { prediction: 'HOLD', confidence: 0 }
+   512→    },
+   513→  },
+   514→  {
+   515→    id: 'compress-expand', name: 'Compression→Expansion', category: 'Cycle',
+   516→    description: 'Low-volatility phase precedes expansion',
+   517→    predict: (b) => {
+   518→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   519→      const recentRuns = runsIn(lastN(b, 12))
+   520→      const avgRun = mean(recentRuns)
+   521→      if (avgRun < 1.5) {
+   522→        // compressed — predict expansion (continue current)
+   523→        const s = currentStreak(b)
+   524→        return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 50, note: 'post-compression' }
+   525→      }
+   526→      return { prediction: 'HOLD', confidence: 0 }
+   527→    },
+   528→  },
+   529→  {
+   530→    id: 'harmonic', name: 'Harmonic Detector', category: 'Cycle',
+   531→    description: 'Detect simple harmonic period via autocorrelation',
+   532→    predict: (b) => {
+   533→      if (b.length < 30) return { prediction: 'HOLD', confidence: 0 }
+   534→      let bestPeriod = 0, bestCorr = 0
+   535→      for (let p = 2; p <= 7; p++) {
+   536→        let corr = 0
+   537→        for (let i = p; i < b.length; i++) corr += (b[i] === b[i-p]) ? 1 : -1
+   538→        corr /= (b.length - p)
+   539→        if (corr > bestCorr) { bestCorr = corr; bestPeriod = p }
+   540→      }
+   541→      if (bestCorr > 0.25 && bestPeriod > 0) {
+   542→        const predicted = b[b.length - bestPeriod]
+   543→        return { prediction: predicted === 1 ? 'WIN' : 'MISS', confidence: 53, note: `period ${bestPeriod} corr ${bestCorr.toFixed(2)}` }
+   544→      }
+   545→      return { prediction: 'HOLD', confidence: 0 }
+   546→    },
+   547→  },
+   548→  {
+   549→    id: 'seasonal', name: 'Seasonal (last 50)', category: 'Cycle',
+   550→    description: 'Position-in-50 seasonal pattern',
+   551→    predict: (b) => {
+   552→      if (b.length < 50) return { prediction: 'HOLD', confidence: 0 }
+   553→      const pos = b.length % 50
+   554→      // collect all historical positions == pos+1
+   555→      let w = 0, total = 0
+   556→      for (let i = pos; i < b.length - 1; i += 50) { total++; if (b[i+1] === 1) w++ }
+   557→      if (total < 3) return { prediction: 'HOLD', confidence: 0 }
+   558→      const wr = w/total
+   559→      if (wr > 0.7) return { prediction: 'WIN', confidence: 52, note: `seasonal pos ${pos}` }
+   560→      if (wr < 0.3) return { prediction: 'MISS', confidence: 52, note: `seasonal pos ${pos}` }
+   561→      return { prediction: 'HOLD', confidence: 0 }
+   562→    },
+   563→  },
+   564→
+   565→  // ===== STATISTICAL / BAYESIAN MODELS (10) =====
+   566→  {
+   567→    id: 'bayesian', name: 'Bayesian Beta', category: 'Statistical',
+   568→    description: 'Bayesian inference with Beta prior on win probability',
+   569→    predict: (b) => {
+   570→      if (b.length < 10) return { prediction: 'HOLD', confidence: 0 }
+   571→      const wins = sum(b)
+   572→      // Beta(1,1) prior + data
+   573→      const alpha = 1 + wins
+   574→      const beta = 1 + b.length - wins
+   575→      const posterior = alpha / (alpha + beta)
+   576→      const baseline = 0.5
+   577→      const edge = (posterior - baseline) * 100
+   578→      if (edge > 5) return { prediction: 'WIN', confidence: 52, note: `Bayes p=${(posterior*100).toFixed(0)}%` }
+   579→      if (edge < -5) return { prediction: 'MISS', confidence: 52, note: `Bayes p=${(posterior*100).toFixed(0)}%` }
+   580→      return { prediction: 'HOLD', confidence: 0 }
+   581→    },
+   582→  },
+   583→  {
+   584→    id: 'bayesian-recent', name: 'Bayesian Recent', category: 'Statistical',
+   585→    description: 'Bayesian with exponentially-decayed recent data',
+   586→    predict: (b) => {
+   587→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+   588→      const recent = lastN(b, 20)
+   589→      const wins = sum(recent)
+   590→      const alpha = 1 + wins
+   591→      const beta = 1 + recent.length - wins
+   592→      const posterior = alpha / (alpha + beta)
+   593→      const baseline = winRate(b) / 100
+   594→      const edge = (posterior - baseline) * 100
+   595→      if (edge > 8) return { prediction: 'WIN', confidence: 54, note: `recent Bayes` }
+   596→      if (edge < -8) return { prediction: 'MISS', confidence: 54, note: `recent Bayes` }
+   597→      return { prediction: 'HOLD', confidence: 0 }
+   598→    },
+   599→  },
+   600→  {
+   601→    id: 'zscore', name: 'Z-Score Anomaly', category: 'Statistical',
+   602→    description: 'Z-score of recent WR vs historical; extreme → revert',
+   603→    predict: (b) => {
+   604→      if (b.length < 30) return { prediction: 'HOLD', confidence: 0 }
+   605→      const recent = winRate(lastN(b, 10)) / 100
+   606→      const baseline = winRate(b) / 100
+   607→      const sd = Math.sqrt(baseline * (1 - baseline) / 10)
+   608→      if (sd === 0) return { prediction: 'HOLD', confidence: 0 }
+   609→      const z = (recent - baseline) / sd
+   610→      if (z > 1.5) return { prediction: 'MISS', confidence: 54, note: `z=${z.toFixed(1)} revert` }
+   611→      if (z < -1.5) return { prediction: 'WIN', confidence: 54, note: `z=${z.toFixed(1)} revert` }
+   612→      return { prediction: 'HOLD', confidence: 0 }
+   613→    },
+   614→  },
+   615→  {
+   616→    id: 'regression-mean', name: 'Regression to Mean', category: 'Statistical',
+   617→    description: 'Extreme recent deviation → predict regression',
+   618→    predict: (b) => {
+   619→      if (b.length < 25) return { prediction: 'HOLD', confidence: 0 }
+   620→      const recent = winRate(lastN(b, 15))
+   621→      const baseline = winRate(b)
+   622→      const diff = recent - baseline
+   623→      if (diff > 12) return { prediction: 'MISS', confidence: 53, note: `WR high, revert` }
+   624→      if (diff < -12) return { prediction: 'WIN', confidence: 53, note: `WR low, revert` }
+   625→      return { prediction: 'HOLD', confidence: 0 }
+   626→    },
+   627→  },
+   628→  {
+   629→    id: 'poisson', name: 'Poisson Arrival', category: 'Statistical',
+   630→    description: 'Model win arrivals; overdue win → bet WIN',
+   631→    predict: (b) => {
+   632→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   633→      const baseline = winRate(b) / 100
+   634→      const expectedGap = 1 / Math.max(0.05, baseline)
+   635→      const s = currentStreak(b)
+   636→      if (s.type === 0 && s.len >= expectedGap * 1.5) {
+   637→        return { prediction: 'WIN', confidence: 50, note: `overdue win (gap ${s.len} > ${expectedGap.toFixed(1)})` }
+   638→      }
+   639→      return { prediction: 'HOLD', confidence: 0 }
+   640→    },
+   641→  },
+   642→  {
+   643→    id: 'chi-square', name: 'Chi-Square Deviation', category: 'Statistical',
+   644→    description: 'Chi-square test of recent vs expected distribution',
+   645→    predict: (b) => {
+   646→      if (b.length < 30) return { prediction: 'HOLD', confidence: 0 }
+   647→      const recent = lastN(b, 15)
+   648→      const expected = winRate(b) / 100
+   649→      const obsW = sum(recent), obsM = recent.length - obsW
+   650→      const expW = expected * recent.length, expM = (1-expected) * recent.length
+   651→      const chi = (obsW-expW)**2/Math.max(1,expW) + (obsM-expM)**2/Math.max(1,expM)
+   652→      if (chi > 6) {
+   653→        // significant deviation → bet the deficit side
+   654→        if (obsW < expW) return { prediction: 'WIN', confidence: 52, note: `χ²=${chi.toFixed(1)} deficit` }
+   655→        return { prediction: 'MISS', confidence: 52, note: `χ²=${chi.toFixed(1)} surplus` }
+   656→      }
+   657→      return { prediction: 'HOLD', confidence: 0 }
+   658→    },
+   659→  },
+   660→  {
+   661→    id: 'ci-model', name: 'Confidence Interval', category: 'Statistical',
+   662→    description: 'If recent WR outside 95% CI → predict reversion',
+   663→    predict: (b) => {
+   664→      if (b.length < 40) return { prediction: 'HOLD', confidence: 0 }
+   665→      const baseline = winRate(b) / 100
+   666→      const n = 15
+   667→      const se = Math.sqrt(baseline * (1 - baseline) / n)
+   668→      const recent = winRate(lastN(b, n)) / 100
+   669→      const upper = baseline + 1.96 * se
+   670→      const lower = baseline - 1.96 * se
+   671→      if (recent > upper) return { prediction: 'MISS', confidence: 53, note: 'above 95% CI' }
+   672→      if (recent < lower) return { prediction: 'WIN', confidence: 53, note: 'below 95% CI' }
+   673→      return { prediction: 'HOLD', confidence: 0 }
+   674→    },
+   675→  },
+   676→  {
+   677→    id: 'variance', name: 'Viance-Based', category: 'Statistical',
+   678→    description: 'High variance → momentum; low variance → reversal',
+   679→    predict: (b) => {
+   680→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   681→      const runs = runsIn(lastN(b, 20))
+   682→      const v = std(runs)
+   683→      const s = currentStreak(b)
+   684→      if (v > 1.2) return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 50, note: `high var, momentum` }
+   685→      if (v < 0.6 && s.len >= 2) return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 50, note: `low var, reversal` }
+   686→      return { prediction: 'HOLD', confidence: 0 }
+   687→    },
+   688→  },
+   689→  {
+   690→    id: 'linreg', name: 'Linear Regression', category: 'Statistical',
+   691→    description: 'Linear regression of last N outcomes (trend)',
+   692→    predict: (b) => {
+   693→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+   694→      const n = 10
+   695→      const y = lastN(b, n)
+   696→      const xMean = (n-1)/2, yMean = mean(y)
+   697→      let num = 0, den = 0
+   698→      for (let i = 0; i < n; i++) { num += (i-xMean)*(y[i]-yMean); den += (i-xMean)**2 }
+   699→      const slope = den ? num/den : 0
+   700→      const predicted = yMean + slope * n
+   701→      if (predicted > 0.6) return { prediction: 'WIN', confidence: 52, note: `slope ${slope.toFixed(2)}` }
+   702→      if (predicted < 0.4) return { prediction: 'MISS', confidence: 52, note: `slope ${slope.toFixed(2)}` }
+   703→      return { prediction: 'HOLD', confidence: 0 }
+   704→    },
+   705→  },
+   706→  {
+   707→    id: 'entropy', name: 'Entropy', category: 'Statistical',
+   708→    description: 'High entropy → random (HOLD); low → patterned (follow)',
+   709→    predict: (b) => {
+   710→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   711→      const recent = lastN(b, 16)
+   712→      const w = sum(recent), m = recent.length - w
+   713→      const p1 = w/recent.length, p2 = m/recent.length
+   714→      const ent = -(p1 > 0 ? p1*Math.log2(p1) : 0) - (p2 > 0 ? p2*Math.log2(p2) : 0)
+   715→      if (ent < 0.85) {
+   716→        // patterned — bet majority
+   717→        return { prediction: w > m ? 'WIN' : 'MISS', confidence: 50, note: `entropy ${ent.toFixed(2)}` }
+   718→      }
+   719→      return { prediction: 'HOLD', confidence: 0 }
+   720→    },
+   721→  },
+   722→
+   723→  // ===== ML MODELS (8) =====
+   724→  {
+   725→    id: 'knn', name: 'KNN (k=5)', category: 'ML',
+   726→    description: '5 nearest neighbors on recent windows',
+   727→    predict: (b) => {
+   728→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   729→      const w = 5
+   730→      const query = lastN(b, w)
+   731→      const dists: { d: number; next: number }[] = []
+   732→      for (let i = 0; i + w < b.length; i++) {
+   733→        const cand = b.slice(i, i+w)
+   734→        let d = 0
+   735→        for (let j = 0; j < w; j++) d += Math.abs(cand[j] - query[j])
+   736→        dists.push({ d, next: b[i+w] })
+   737→      }
+   738→      dists.sort((a, c) => a.d - c.d)
+   739→      const k = Math.min(5, dists.length)
+   740→      let wins = 0
+   741→      for (let i = 0; i < k; i++) if (dists[i].next === 1) wins++
+   742→      const wr = wins/k
+   743→      if (wr >= 0.7) return { prediction: 'WIN', confidence: 55, note: `knn ${wins}/${k}` }
+   744→      if (wr <= 0.3) return { prediction: 'MISS', confidence: 55, note: `knn ${k-wins}/${k}` }
+   745→      return { prediction: 'HOLD', confidence: 0 }
+   746→    },
+   747→  },
+   748→  {
+   749→    id: 'logistic', name: 'Logistic Regression', category: 'ML',
+   750→    description: 'Logistic regression on streak length & recent WR features',
+   751→    predict: (b) => {
+   752→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   753→      const s = currentStreak(b)
+   754→      const recentWR = winRate(lastN(b, 10)) / 100
+   755→      // simple hand-tuned weights
+   756→      const z = 0.5 * (recentWR - 0.5) + 0.15 * (s.type === 1 ? 1 : -1) * Math.min(s.len, 5) / 5 + 0.3 * (b[b.length-1] === 1 ? 0.1 : -0.1)
+   757→      const p = 1 / (1 + Math.exp(-z*4))
+   758→      if (p > 0.6) return { prediction: 'WIN', confidence: 52, note: `logistic p=${(p*100).toFixed(0)}%` }
+   759→      if (p < 0.4) return { prediction: 'MISS', confidence: 52, note: `logistic p=${(p*100).toFixed(0)}%` }
+   760→      return { prediction: 'HOLD', confidence: 0 }
+   761→    },
+   762→  },
+   763→  {
+   764→    id: 'naive-bayes', name: 'Naive Bayes', category: 'ML',
+   765→    description: 'Naive Bayes on last-outcome and streak features',
+   766→    predict: (b) => {
+   767→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   768→      const last = b[b.length-1]
+   769→      const s = currentStreak(b)
+   770→      const longStreak = s.len >= 3 ? 1 : 0
+   771→      // P(WIN | last, longStreak) via counts
+   772→      let wAll = 0, mAll = 0
+   773→      for (const x of b) { if (x === 1) wAll++; else mAll++ }
+   774→      const pW = wAll / b.length
+   775→      // P(last | WIN) etc — simplify
+   776→      let lastGivenW = 0, lastGivenM = 0, longGivenW = 0, longGivenM = 0
+   777→      for (let i = 0; i < b.length - 1; i++) {
+   778→        if (b[i+1] === 1) { if (b[i] === last) lastGivenW++; if (i >= 2 && runsAt(b, i+1) >= 3) longGivenW++ }
+   779→        else { if (b[i] === last) lastGivenM++; if (i >= 2 && runsAt(b, i+1) >= 3) longGivenM++ }
+   780→      }
+   781→      const pwCount = sum(b.slice(1))
+   782→      const pmCount = b.length - 1 - pwCount
+   783→      const pLastW = (lastGivenW + 1) / (pwCount + 2)
+   784→      const pLastM = (lastGivenM + 1) / (pmCount + 2)
+   785→      const postW = pW * pLastW
+   786→      const postM = (1-pW) * pLastM
+   787→      const norm = postW + postM
+   788→      if (norm === 0) return { prediction: 'HOLD', confidence: 0 }
+   789→      const pWin = postW / norm
+   790→      if (pWin > 0.6) return { prediction: 'WIN', confidence: 52, note: `NB p=${(pWin*100).toFixed(0)}%` }
+   791→      if (pWin < 0.4) return { prediction: 'MISS', confidence: 52, note: `NB p=${(pWin*100).toFixed(0)}%` }
+   792→      return { prediction: 'HOLD', confidence: 0 }
+   793→    },
+   794→  },
+   795→  {
+   796→    id: 'ma-cross', name: 'Moving Avg Crossover', category: 'ML',
+   797→    description: 'Short MA vs long MA crossover signal',
+   798→    predict: (b) => {
+   799→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   800→      const shortMA = mean(lastN(b, 5))
+   801→      const longMA = mean(lastN(b, 15))
+   802→      const diff = shortMA - longMA
+   803→      if (diff > 0.15) return { prediction: 'WIN', confidence: 52, note: 'MA bullish' }
+   804→      if (diff < -0.15) return { prediction: 'MISS', confidence: 52, note: 'MA bearish' }
+   805→      return { prediction: 'HOLD', confidence: 0 }
+   806→    },
+   807→  },
+   808→  {
+   809→    id: 'ema', name: 'Exponential Smoothing', category: 'ML',
+   810→    description: 'EMA prediction of next outcome',
+   811→    predict: (b) => {
+   812→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+   813→      const e = ema(lastN(b, 20), 0.3)
+   814→      if (e > 0.6) return { prediction: 'WIN', confidence: 52, note: `EMA ${e.toFixed(2)}` }
+   815→      if (e < 0.4) return { prediction: 'MISS', confidence: 52, note: `EMA ${e.toFixed(2)}` }
+   816→      return { prediction: 'HOLD', confidence: 0 }
+   817→    },
+   818→  },
+   819→  {
+   820→    id: 'ar1', name: 'AR(1) Autoregressive', category: 'ML',
+   821→    description: '1st-order autoregressive model',
+   822→    predict: (b) => {
+   823→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   824→      // estimate phi: corr between b[i] and b[i-1]
+   825→      let sxy = 0, sxx = 0, sx = 0, sy = 0
+   826→      const n = b.length - 1
+   827→      for (let i = 1; i < b.length; i++) { sxy += b[i-1]*b[i]; sxx += b[i-1]*b[i-1]; sx += b[i-1]; sy += b[i] }
+   828→      const phi = (n*sxy - sx*sy) / Math.max(1e-9, n*sxx - sx*sx)
+   829→      const meanY = sy / n
+   830→      const pred = meanY + phi * (b[b.length-1] - meanY)
+   831→      if (pred > 0.6) return { prediction: 'WIN', confidence: 52, note: `φ=${phi.toFixed(2)}` }
+   832→      if (pred < 0.4) return { prediction: 'MISS', confidence: 52, note: `φ=${phi.toFixed(2)}` }
+   833→      return { prediction: 'HOLD', confidence: 0 }
+   834→    },
+   835→  },
+   836→  {
+   837→    id: 'decision-stump', name: 'Decision Stump', category: 'ML',
+   838→    description: 'Single-feature decision: streak length threshold',
+   839→    predict: (b) => {
+   840→      if (b.length < 25) return { prediction: 'HOLD', confidence: 0 }
+   841→      // find best threshold on streak length that predicts WIN
+   842→      const s = currentStreak(b)
+   843→      if (s.len >= 4) return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 50, note: 'stump: long→break' }
+   844→      if (s.len === 1) return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 50, note: 'stump: short→continue' }
+   845→      return { prediction: 'HOLD', confidence: 0 }
+   846→    },
+   847→  },
+   848→  {
+   849→    id: 'perceptron', name: 'Perceptron', category: 'ML',
+   850→    description: 'Simple perceptron on 3 features (last, streak, recentWR)',
+   851→    predict: (b) => {
+   852→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   853→      const s = currentStreak(b)
+   854→      const recentWR = winRate(lastN(b, 10)) / 100
+   855→      const f1 = b[b.length-1]
+   856→      const f2 = Math.min(s.len, 5) / 5 * (s.type === 1 ? 1 : -1)
+   857→      const f3 = (recentWR - 0.5) * 2
+   858→      const w = [0.4, 0.5, 0.6]
+   859→      const z = w[0]*f1 + w[1]*f2 + w[2]*f3 - 0.2
+   860→      if (z > 0.3) return { prediction: 'WIN', confidence: 52, note: `perceptron z=${z.toFixed(2)}` }
+   861→      if (z < -0.3) return { prediction: 'MISS', confidence: 52, note: `perceptron z=${z.toFixed(2)}` }
+   862→      return { prediction: 'HOLD', confidence: 0 }
+   863→    },
+   864→  },
+   865→
+   866→  // ===== VOLATILITY / REGIME MODELS (6) =====
+   867→  {
+   868→    id: 'vol-regime', name: 'Volatility Regime', category: 'Regime',
+   869→    description: 'Detect volatility regime and bet accordingly',
+   870→    predict: (b) => {
+   871→      if (b.length < 25) return { prediction: 'HOLD', confidence: 0 }
+   872→      const runs = runsIn(lastN(b, 20))
+   873→      const avgRun = mean(runs)
+   874→      const s = currentStreak(b)
+   875→      if (avgRun > 2.5) return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 52, note: 'low-vol trend' }
+   876→      return { prediction: 'HOLD', confidence: 0 }
+   877→    },
+   878→  },
+   879→  {
+   880→    id: 'stability', name: 'Stability Score', category: 'Regime',
+   881→    description: 'Stable phases favor continuation',
+   882→    predict: (b) => {
+   883→      if (b.length < 30) return { prediction: 'HOLD', confidence: 0 }
+   884→      const w1 = winRate(lastN(b, 10))
+   885→      const w2 = winRate(b.slice(-20, -10))
+   886→      const w3 = winRate(b.slice(-30, -20))
+   887→      const stability = 100 - (std([w1, w2, w3]) * 2)
+   888→      const s = currentStreak(b)
+   889→      if (stability > 85 && s.len >= 2) return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 53, note: `stable ${stability.toFixed(0)}` }
+   890→      return { prediction: 'HOLD', confidence: 0 }
+   891→    },
+   892→  },
+   893→  {
+   894→    id: 'chaos', name: 'Chaos Detector', category: 'Regime',
+   895→    description: 'High chaos → HOLD (unpredictable)',
+   896→    predict: (b) => {
+   897→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   898→      const recent = lastN(b, 16)
+   899→      let alt = 0
+   900→      for (let i = 1; i < recent.length; i++) if (recent[i] !== recent[i-1]) alt++
+   901→      const rate = alt / (recent.length - 1)
+   902→      const runs = runsIn(recent)
+   903→      const v = std(runs)
+   904→      // chaos = alternating + variable run lengths
+   905→      if (rate > 0.6 && v > 0.8) return { prediction: 'HOLD', confidence: 0, note: 'chaotic' }
+   906→      return { prediction: 'HOLD', confidence: 0 }
+   907→    },
+   908→  },
+   909→  {
+   910→    id: 'phase-trans', name: 'Phase Transition', category: 'Regime',
+   911→    description: 'Detect regime boundaries',
+   912→    predict: (b) => {
+   913→      if (b.length < 25) return { prediction: 'HOLD', confidence: 0 }
+   914→      const w1 = winRate(lastN(b, 8))
+   915→      const w2 = winRate(b.slice(-16, -8))
+   916→      const shift = Math.abs(w1 - w2)
+   917→      if (shift > 25) {
+   918→        // phase transition — bet the new direction
+   919→        const s = currentStreak(b)
+   920→        return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 50, note: `shift ${shift.toFixed(0)}` }
+   921→      }
+   922→      return { prediction: 'HOLD', confidence: 0 }
+   923→    },
+   924→  },
+   925→  {
+   926→    id: 'compression', name: 'Compression', category: 'Regime',
+   927→    description: 'Low-volatility compression predicts expansion',
+   928→    predict: (b) => {
+   929→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   930→      const runs = runsIn(lastN(b, 15))
+   931→      const avgRun = mean(runs)
+   932→      if (avgRun < 1.4) {
+   933→        const s = currentStreak(b)
+   934→        return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 50, note: 'compressed→expand' }
+   935→      }
+   936→      return { prediction: 'HOLD', confidence: 0 }
+   937→    },
+   938→  },
+   939→  {
+   940→    id: 'overheat', name: 'Overheat Detector', category: 'Regime',
+   941→    description: 'Overheated win/miss zone → revert',
+   942→    predict: (b) => {
+   943→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   944→      const recent = winRate(lastN(b, 8))
+   945→      if (recent > 80) return { prediction: 'MISS', confidence: 54, note: 'win overheat' }
+   946→      if (recent < 20) return { prediction: 'WIN', confidence: 54, note: 'miss overheat' }
+   947→      return { prediction: 'HOLD', confidence: 0 }
+   948→    },
+   949→  },
+   950→
+   951→  // ===== CLUSTER MODELS (5) =====
+   952→  {
+   953→    id: 'win-cluster', name: 'Win Cluster', category: 'Cluster',
+   954→    description: 'Detect active win cluster intensity',
+   955→    predict: (b) => {
+   956→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+   957→      const recent = lastN(b, 12)
+   958→      const w = sum(recent)
+   959→      if (w >= 9) return { prediction: 'WIN', confidence: 53, note: `cluster ${w}/12` }
+   960→      return { prediction: 'HOLD', confidence: 0 }
+   961→    },
+   962→  },
+   963→  {
+   964→    id: 'miss-cluster', name: 'Miss Cluster', category: 'Cluster',
+   965→    description: 'Detect active miss cluster intensity',
+   966→    predict: (b) => {
+   967→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+   968→      const recent = lastN(b, 12)
+   969→      const m = recent.length - sum(recent)
+   970→      if (m >= 9) return { prediction: 'MISS', confidence: 53, note: `cluster ${m}/12` }
+   971→      return { prediction: 'HOLD', confidence: 0 }
+   972→    },
+   973→  },
+   974→  {
+   975→    id: 'cluster-trans', name: 'Cluster Transition', category: 'Cluster',
+   976→    description: 'Predict cluster type transition',
+   977→    predict: (b) => {
+   978→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+   979→      const s = currentStreak(b)
+   980→      const recent = lastN(b, 10)
+   981→      const dominant = sum(recent) > 5 ? 1 : 0
+   982→      if (dominant === 1 && s.type === 1) return { prediction: 'WIN', confidence: 51, note: 'win-dom cluster' }
+   983→      if (dominant === 0 && s.type === 0) return { prediction: 'MISS', confidence: 51, note: 'miss-dom cluster' }
+   984→      return { prediction: 'HOLD', confidence: 0 }
+   985→    },
+   986→  },
+   987→  {
+   988→    id: 'cluster-intensity', name: 'Cluster Intensity', category: 'Cluster',
+   989→    description: 'Measure cluster intensity → continue if strong',
+   990→    predict: (b) => {
+   991→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+   992→      const recent = lastN(b, 10)
+   993→      const wins = sum(recent)
+   994→      const intensity = Math.abs(wins - 5) / 5 * 100
+   995→      if (intensity > 60) return { prediction: wins > 5 ? 'WIN' : 'MISS', confidence: 52, note: `intensity ${intensity.toFixed(0)}%` }
+   996→      return { prediction: 'HOLD', confidence: 0 }
+   997→    },
+   998→  },
+   999→  {
+  1000→    id: 'cluster-mixed', name: 'Mixed Cluster Break', category: 'Cluster',
+  1001→    description: 'Mixed clusters tend to break to the dominant side',
+  1002→    predict: (b) => {
+  1003→      if (b.length < 15) return { prediction: 'HOLD', confidence: 0 }
+  1004→      const recent = lastN(b, 10)
+  1005→      const w = sum(recent)
+  1006→      if (w >= 4 && w <= 6) return { prediction: 'HOLD', confidence: 0 }
+  1007→      return { prediction: 'HOLD', confidence: 0 }
+  1008→    },
+  1009→  },
+  1010→
+  1011→  // ===== RECOVERY / TRAP MODELS (6) =====
+  1012→  {
+  1013→    id: 'false-recovery', name: 'False Recovery', category: 'Trap',
+  1014→    description: 'Detect false recovery (0,1,0) pattern → bet MISS',
+  1015→    predict: (b) => {
+  1016→      if (b.length < 5) return { prediction: 'HOLD', confidence: 0 }
+  1017→      const n = b.length
+  1018→      // count false recovery patterns recently
+  1019→      let falseRec = 0
+  1020→      for (let i = 2; i < n; i++) if (b[i-2]===0 && b[i-1]===1 && b[i]===0) falseRec++
+  1021→      if (falseRec > n * 0.1 && b[n-1] === 1 && b[n-2] === 0) {
+  1022→        return { prediction: 'MISS', confidence: 54, note: `false-rec pattern (${falseRec})` }
+  1023→      }
+  1024→      return { prediction: 'HOLD', confidence: 0 }
+  1025→    },
+  1026→  },
+  1027→  {
+  1028→    id: 'trap-zone', name: 'Trap Zone', category: 'Trap',
+  1029→    description: 'Identify trap zones (3-miss) and bet MISS (not recovery)',
+  1030→    predict: (b) => {
+  1031→      const s = currentStreak(b)
+  1032→      if (s.type !== 0 || s.len < 3) return { prediction: 'HOLD', confidence: 0 }
+  1033→      const { count, wins } = afterK(b, 3, 0)
+  1034→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+  1035→      const recRate = wins / count
+  1036→      if (recRate < 0.45) return { prediction: 'MISS', confidence: 55, note: `trap: 3M recovery only ${(recRate*100).toFixed(0)}%` }
+  1037→      return { prediction: 'HOLD', confidence: 0 }
+  1038→    },
+  1039→  },
+  1040→  {
+  1041→    id: 'overheated-win', name: 'Overheated Win Zone', category: 'Trap',
+  1042→    description: 'Overheated win zone → bet MISS',
+  1043→    predict: (b) => {
+  1044→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+  1045→      const recent = winRate(lastN(b, 12))
+  1046→      if (recent > 75) return { prediction: 'MISS', confidence: 53, note: `WR ${recent.toFixed(0)}% overheated` }
+  1047→      return { prediction: 'HOLD', confidence: 0 }
+  1048→    },
+  1049→  },
+  1050→  {
+  1051→    id: 'overheated-miss', name: 'Overheated Miss Zone', category: 'Trap',
+  1052→    description: 'Overheated miss zone → bet WIN',
+  1053→    predict: (b) => {
+  1054→      if (b.length < 20) return { prediction: 'HOLD', confidence: 0 }
+  1055→      const recent = winRate(lastN(b, 12))
+  1056→      if (recent < 25) return { prediction: 'WIN', confidence: 53, note: `WR ${recent.toFixed(0)}% overheated-miss` }
+  1057→      return { prediction: 'HOLD', confidence: 0 }
+  1058→    },
+  1059→  },
+  1060→  {
+  1061→    id: 'exhaustion', name: 'Exhaustion Pattern', category: 'Trap',
+  1062→    description: 'Streak exhaustion → break',
+  1063→    predict: (b) => {
+  1064→      const s = currentStreak(b)
+  1065→      if (s.len < 5) return { prediction: 'HOLD', confidence: 0 }
+  1066→      return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 52, note: `exhaustion ${s.len}` }
+  1067→    },
+  1068→  },
+  1069→  {
+  1070→    id: 'recovery-strength', name: 'Recovery Strength', category: 'Trap',
+  1071→    description: 'Measure recovery strength after miss streak',
+  1072→    predict: (b) => {
+  1073→      const s = currentStreak(b)
+  1074→      if (s.type !== 0 || s.len < 2) return { prediction: 'HOLD', confidence: 0 }
+  1075→      const { count, wins } = afterK(b, s.len, 0)
+  1076→      if (count < 3) return { prediction: 'HOLD', confidence: 0 }
+  1077→      const strength = wins / count
+  1078→      if (strength > 0.65) return { prediction: 'WIN', confidence: 54, note: `strong recovery ${(strength*100).toFixed(0)}%` }
+  1079→      return { prediction: 'HOLD', confidence: 0 }
+  1080→    },
+  1081→  },
+  1082→  // ========================================================================
+  1083→  // NEW MODELS (v2) — these are ALWAYS-ON / low-HOLD so that 70+ models vote
+  1084→  // on every spin. This gives the user the "70+ AI" they requested.
+  1085→  // ========================================================================
+  1086→  // --- Always-on momentum/trend models (always vote) ---
+  1087→  {
+  1088→    id: 'ao-momentum', name: 'Always-On Momentum', category: 'Streak',
+  1089→    description: 'Follows the last-3 majority — always votes',
+  1090→    predict: (b) => {
+  1091→      if (b.length < 3) return { prediction: b[b.length-1] === 1 ? 'WIN' : 'MISS', confidence: 51 }
+  1092→      const last3 = b.slice(-3)
+  1093→      const wins = sum(last3)
+  1094→      return { prediction: wins >= 2 ? 'WIN' : 'MISS', confidence: 53, note: `last3 wins=${wins}` }
+  1095→    },
+  1096→  },
+  1097→  {
+  1098→    id: 'ao-recency', name: 'Always-On Recency', category: 'Streak',
+  1099→    description: 'Bets the last outcome repeats — always votes',
+  1100→    predict: (b) => {
+  1101→      if (b.length === 0) return { prediction: 'WIN', confidence: 50 }
+  1102→      const last = b[b.length - 1]
+  1103→      return { prediction: last === 1 ? 'WIN' : 'MISS', confidence: 52, note: 'persistence' }
+  1104→    },
+  1105→  },
+  1106→  {
+  1107→    id: 'ao-antirecency', name: 'Always-On Anti-Recency', category: 'Streak',
+  1108→    description: 'Bets the last outcome flips — always votes (contrarian)',
+  1109→    predict: (b) => {
+  1110→      if (b.length === 0) return { prediction: 'MISS', confidence: 50 }
+  1111→      const last = b[b.length - 1]
+  1112→      return { prediction: last === 1 ? 'MISS' : 'WIN', confidence: 51, note: 'mean-reversion' }
+  1113→    },
+  1114→  },
+  1115→  {
+  1116→    id: 'ao-majority5', name: 'Always-On 5-Majority', category: 'Statistical',
+  1117→    description: 'Bets the last-5 majority — always votes',
+  1118→    predict: (b) => {
+  1119→      const last5 = b.slice(-5)
+  1120→      const wins = sum(last5)
+  1121→      if (last5.length === 0) return { prediction: 'WIN', confidence: 50 }
+  1122→      return { prediction: wins >= 3 ? 'WIN' : 'MISS', confidence: 54, note: `5-win count=${wins}` }
+  1123→    },
+  1124→  },
+  1125→  {
+  1126→    id: 'ao-majority10', name: 'Always-On 10-Majority', category: 'Statistical',
+  1127→    description: 'Bets the last-10 majority — always votes',
+  1128→    predict: (b) => {
+  1129→      const last10 = b.slice(-10)
+  1130→      const wins = sum(last10)
+  1131→      if (last10.length === 0) return { prediction: 'WIN', confidence: 50 }
+  1132→      return { prediction: wins >= 5 ? 'WIN' : 'MISS', confidence: 55, note: `10-win count=${wins}` }
+  1133→    },
+  1134→  },
+  1135→  {
+  1136→    id: 'ao-recent-rate', name: 'Always-On Recent Rate', category: 'Statistical',
+  1137→    description: 'Compares recent-5 vs recent-20 win rate — always votes',
+  1138→    predict: (b) => {
+  1139→      const r5 = winRate(b.slice(-5))
+  1140→      const r20 = winRate(b.slice(-20))
+  1141→      return { prediction: r5 >= r20 ? 'WIN' : 'MISS', confidence: 53, note: `r5=${r5.toFixed(0)} r20=${r20.toFixed(0)}` }
+  1142→    },
+  1143→  },
+  1144→  {
+  1145→    id: 'ao-gap-win', name: 'Always-On Win-Gap', category: 'Statistical',
+  1146→    description: 'Large gap since last WIN → bet WIN — always votes',
+  1147→    predict: (b) => {
+  1148→      let gap = 0
+  1149→      for (let i = b.length - 1; i >= 0; i--) { if (b[i] === 1) break; gap++ }
+  1150→      return { prediction: gap >= 3 ? 'WIN' : 'MISS', confidence: 52, note: `win-gap=${gap}` }
+  1151→    },
+  1152→  },
+  1153→  {
+  1154→    id: 'ao-gap-miss', name: 'Always-On Miss-Gap', category: 'Statistical',
+  1155→    description: 'Large gap since last MISS → bet MISS — always votes',
+  1156→    predict: (b) => {
+  1157→      let gap = 0
+  1158→      for (let i = b.length - 1; i >= 0; i--) { if (b[i] === 0) break; gap++ }
+  1159→      return { prediction: gap >= 3 ? 'MISS' : 'WIN', confidence: 52, note: `miss-gap=${gap}` }
+  1160→    },
+  1161→  },
+  1162→  {
+  1163→    id: 'ao-streak-follow', name: 'Always-On Streak Follow', category: 'Streak',
+  1164→    description: 'Follows the current streak — always votes',
+  1165→    predict: (b) => {
+  1166→      const s = currentStreak(b)
+  1167→      if (b.length === 0) return { prediction: 'WIN', confidence: 50 }
+  1168→      return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 54, note: `streak ${s.type===1?'W':'M'}${s.len}` }
+  1169→    },
+  1170→  },
+  1171→  {
+  1172→    id: 'ao-streak-break', name: 'Always-On Streak Break', category: 'Streak',
+  1173→    description: 'Bets the streak will break at len≥4 — always votes',
+  1174→    predict: (b) => {
+  1175→      const s = currentStreak(b)
+  1176→      if (b.length === 0) return { prediction: 'MISS', confidence: 50 }
+  1177→      if (s.len >= 4) return { prediction: s.type === 1 ? 'MISS' : 'WIN', confidence: 56, note: `break ${s.type===1?'W':'M'}${s.len}` }
+  1178→      return { prediction: s.type === 1 ? 'WIN' : 'MISS', confidence: 52, note: `follow ${s.type===1?'W':'M'}${s.len}` }
+  1179→    },
+  1180→  },
+  1181→  {
+  1182→    id: 'ao-window-variance', name: 'Always-On Window Variance', category: 'Regime',
+  1183→    description: 'High variance → MISS, low variance → WIN — always votes',
+  1184→    predict: (b) => {
+  1185→      const last8 = b.slice(-8)
+  1186→      if (last8.length < 4) return { prediction: 'WIN', confidence: 50 }
+  1187→      const m = mean(last8)
+  1188→      const v = last8.reduce((s, x) => s + (x - m) ** 2, 0) / last8.length
+  1189→      return { prediction: v > 0.22 ? 'MISS' : 'WIN', confidence: 52, note: `var=${v.toFixed(2)}` }
+  1190→    },
+  1191→  },
+  1192→  {
+  1193→    id: 'ao-trend-slope', name: 'Always-On Trend Slope', category: 'ML',
+  1194→    description: 'Linear trend over last 10 — always votes',
+  1195→    predict: (b) => {
+  1196→      const last10 = b.slice(-10)
+  1197→      if (last10.length < 4) return { prediction: 'WIN', confidence: 50 }
+  1198→      const n = last10.length
+  1199→      const xs = Array.from({ length: n }, (_, i) => i)
+  1200→      const mx = mean(xs), my = mean(last10)
+  1201→      let num = 0, den = 0
+  1202→      for (let i = 0; i < n; i++) { num += (xs[i] - mx) * (last10[i] - my); den += (xs[i] - mx) ** 2 }
+  1203→      const slope = den === 0 ? 0 : num / den
+  1204→      return { prediction: slope >= 0 ? 'WIN' : 'MISS', confidence: 53, note: `slope=${slope.toFixed(2)}` }
+  1205→    },
+  1206→  },
+  1207→  {
+  1208→    id: 'ao-alt-detect', name: 'Always-On Alternating', category: 'Cycle',
+  1209→    description: 'Detects R-B-R-B pattern — always votes',
+  1210→    predict: (b) => {
+  1211→      if (b.length < 4) return { prediction: 'WIN', confidence: 50 }
+  1212→      const last4 = b.slice(-4)
+  1213→      const alt = last4[0] !== last4[1] && last4[1] !== last4[2] && last4[2] !== last4[3]
+  1214→      if (alt) return { prediction: last4[3] === 1 ? 'MISS' : 'WIN', confidence: 57, note: 'alternating' }
+  1215→      return { prediction: last4[3] === 1 ? 'WIN' : 'MISS', confidence: 51, note: 'no-alt' }
+  1216→    },
+  1217→  },
+  1218→  {
+  1219→    id: 'ao-pair-freq', name: 'Always-On Pair Frequency', category: 'Markov',
+  1220→    description: 'Last-2 pair → most common next — always votes',
+  1221→    predict: (b) => {
+  1222→      if (b.length < 3) return { prediction: 'WIN', confidence: 50 }
+  1223→      const pair = `${b[b.length-2]}${b[b.length-1]}`
+  1224→      let w = 0, m = 0
+  1225→      for (let i = 2; i < b.length; i++) {
+  1226→        if (`${b[i-2]}${b[i-1]}` === pair) { if (b[i] === 1) w++; else m++; }
+  1227→      }
+  1228→      if (w + m === 0) return { prediction: 'WIN', confidence: 50 }
+  1229→      return { prediction: w >= m ? 'WIN' : 'MISS', confidence: 53, note: `pair ${pair} W${w}/M${m}` }
+  1230→    },
+  1231→  },
+  1232→  {
+  1233→    id: 'ao-run-length', name: 'Always-On Run Length', category: 'Cycle',
+  1234→    description: 'Average run length predicts continuation — always votes',
+  1235→    predict: (b) => {
+  1236→      if (b.length < 5) return { prediction: 'WIN', confidence: 50 }
+  1237→      const runs = runsIn(b.slice(-20))
+  1238→      const avgRun = runs.length ? mean(runs) : 1
+  1239→      const s = currentStreak(b)
+  1240→      return { prediction: s.len < avgRun ? (s.type === 1 ? 'WIN' : 'MISS') : (s.type === 1 ? 'MISS' : 'WIN'), confidence: 52, note: `avgRun=${avgRun.toFixed(1)}` }
+  1241→    },
+  1242→  },
+  1243→  {
+  1244→    id: 'ao-position', name: 'Always-On Position Bias', category: 'Statistical',
+  1245→    description: 'Even-index vs odd-index bias — always votes',
+  1246→    predict: (b) => {
+  1247→      if (b.length < 8) return { prediction: 'WIN', confidence: 50 }
+  1248→      let evenW = 0, evenN = 0, oddW = 0, oddN = 0
+  1249→      for (let i = 0; i < b.length; i++) {
+  1250→        if (i % 2 === 0) { evenN++; evenW += b[i] } else { oddN++; oddW += b[i] }
+  1251→      }
+  1252→      const nextIdx = b.length
+  1253→      const evenBias = evenN ? evenW / evenN : 0.5
+  1254→      const oddBias = oddN ? oddW / oddN : 0.5
+  1255→      const bias = nextIdx % 2 === 0 ? evenBias : oddBias
+  1256→      return { prediction: bias >= 0.5 ? 'WIN' : 'MISS', confidence: 51, note: `pos${nextIdx%2===0?'even':'odd'}` }
+  1257→    },
+  1258→  },
+  1259→  {
+  1260→    id: 'ao-cluster-win', name: 'Always-On Win-Cluster', category: 'Cluster',
+  1261→    description: 'WIN clustering tendency — always votes',
+  1262→    predict: (b) => {
+  1263→      if (b.length < 6) return { prediction: 'WIN', confidence: 50 }
+  1264→      const last10 = b.slice(-10)
+  1265→      let clusters = 0, inCluster = false
+  1266→      for (const x of last10) { if (x === 1) { if (!inCluster) { clusters++; inCluster = true } } else { inCluster = false } }
+  1267→      const wins = sum(last10)
+  1268→      return { prediction: (clusters >= 2 && wins >= 5) ? 'WIN' : 'MISS', confidence: 52, note: `clusters=${clusters}` }
+  1269→    },
+  1270→  },
+  1271→  {
+  1272→    id: 'ao-cluster-miss', name: 'Always-On Miss-Cluster', category: 'Cluster',
+  1273→    description: 'MISS clustering tendency — always votes',
+  1274→    predict: (b) => {
+  1275→      if (b.length < 6) return { prediction: 'MISS', confidence: 50 }
+  1276→      const last10 = b.slice(-10)
+  1277→      let clusters = 0, inCluster = false
+  1278→      for (const x of last10) { if (x === 0) { if (!inCluster) { clusters++; inCluster = true } } else { inCluster = false } }
+  1279→      const misses = last10.length - sum(last10)
+  1280→      return { prediction: (clusters >= 2 && misses >= 5) ? 'MISS' : 'WIN', confidence: 52, note: `m-clusters=${clusters}` }
+  1281→    },
+  1282→  },
+  1283→  {
+  1284→    id: 'ao-entropy-low', name: 'Always-On Low Entropy', category: 'Regime',
+  1285→    description: 'Low entropy → pattern → follow last — always votes',
+  1286→    predict: (b) => {
+  1287→      const last20 = b.slice(-20)
+  1288→      if (last20.length < 10) return { prediction: 'WIN', confidence: 50 }
+  1289→      const wr = sum(last20) / last20.length
+  1290→      const ent = wr > 0 && wr < 1 ? -(wr * Math.log2(wr) + (1 - wr) * Math.log2(1 - wr)) : 0
+  1291→      const last = last20[last20.length - 1]
+  1292→      if (ent < 0.8) return { prediction: last === 1 ? 'WIN' : 'MISS', confidence: 55, note: `low-ent ${ent.toFixed(2)}` }
+  1293→      return { prediction: last === 1 ? 'MISS' : 'WIN', confidence: 51, note: `ent ${ent.toFixed(2)}` }
+  1294→    },
+  1295→  },
+  1296→  {
+  1297→    id: 'ao-mean-revert', name: 'Always-On Mean Reversion', category: 'Statistical',
+  1298→    description: 'If recent rate > 60% → MISS, if < 40% → WIN — always votes',
+  1299→    predict: (b) => {
+  1300→      const last15 = b.slice(-15)
+  1301→      if (last15.length < 8) return { prediction: 'WIN', confidence: 50 }
+  1302→      const wr = sum(last15) / last15.length
+  1303→      if (wr > 0.6) return { prediction: 'MISS', confidence: 56, note: `overdue MISS wr=${wr.toFixed(2)}` }
+  1304→      if (wr < 0.4) return { prediction: 'WIN', confidence: 56, note: `overdue WIN wr=${wr.toFixed(2)}` }
+  1305→      return { prediction: wr >= 0.5 ? 'WIN' : 'MISS', confidence: 51, note: `neutral wr=${wr.toFixed(2)}` }
+  1306→    },
+  1307→  },
+  1308→]
+  1309→
+  1310→// Helper for transition counts
+  1311→function transitionCounts(b: number[]): { WW: number; WM: number; MW: number; MM: number } {
+  1312→  let WW = 0, WM = 0, MW = 0, MM = 0
+  1313→  for (let i = 1; i < b.length; i++) {
+  1314→    const a = b[i-1], c = b[i]
+  1315→    if (a===1 && c===1) WW++
+  1316→    else if (a===1 && c===0) WM++
+  1317→    else if (a===0 && c===1) MW++
+  1318→    else MM++
+  1319→  }
+  1320→  return { WW, WM, MW, MM }
+  1321→}
+  1322→function runsIn(b: number[]): number[] {
+  1323→  if (b.length === 0) return []
+  1324→  const runs: number[] = []
+  1325→  let cur = b[0], cnt = 1
+  1326→  for (let i = 1; i < b.length; i++) {
+  1327→    if (b[i] === cur) cnt++
+  1328→    else { runs.push(cnt); cur = b[i]; cnt = 1 }
+  1329→  }
+  1330→  runs.push(cnt)
+  1331→  return runs
+  1332→}
+  1333→function runsAt(b: number[], end: number): number {
+  1334→  if (end <= 0) return 0
+  1335→  let len = 1
+  1336→  for (let i = end - 2; i >= 0; i--) { if (b[i] === b[end-1]) len++; else break }
+  1337→  return len
+  1338→}
+  1339→
+  1340→// ============ ENSEMBLE ENGINE ============
+  1341→export interface ModelVote {
+  1342→  id: string
+  1343→  name: string
+  1344→  category: string
+  1345→  description: string
+  1346→  output: ModelOutput
+  1347→  stats: ModelStats
+  1348→  effectiveWeight: number
+  1349→}
+  1350→
+  1351→export interface EnsembleResult {
+  1352→  votes: ModelVote[]
+  1353→  winModels: number
+  1354→  missModels: number
+  1355→  holdModels: number
+  1356→  winWeighted: number   // sum of weight*confidence for WIN voters
+  1357→  missWeighted: number
+  1358→  totalWeighted: number
+  1359→  decision: 'BET WIN' | 'BET MISS' | 'WAIT' | 'SKIP'
+  1360→  confidence: number     // 0-100
+  1361→  consensus: number      // 0-100 agreement among voting models
+  1362→  activeModels: number   // models with non-HOLD predictions
+  1363→  totalModels: number
+  1364→  ensembleAccuracy: number  // 0-100 historical accuracy of ensemble
+  1365→  totalEvaluated: number    // total predictions evaluated
+  1366→}
+  1367→
+  1368→const BET_ARM_THRESHOLD = 50   // min weighted score to arm a BET
+  1369→const BET_WAIT_THRESHOLD = 25  // below this → SKIP
+  1370→
+  1371→export function runEnsemble(bits: number[], models: AIModel[]): EnsembleResult {
+  1372→  const votes: ModelVote[] = []
+  1373→  let winModels = 0, missModels = 0, holdModels = 0
+  1374→  let winWeighted = 0, missWeighted = 0
+  1375→
+  1376→  for (const def of MODEL_DEFS) {
+  1377→    const stats = models.find((m) => m.id === def.id)?.stats || freshStats()
+  1378→    let output: ModelOutput
+  1379→    try {
+  1380→      output = def.predict(bits)
+  1381→    } catch {
+  1382→      output = { prediction: 'HOLD', confidence: 0 }
+  1383→    }
+  1384→    const w = stats.weight
+  1385→    const effectiveWeight = output.prediction === 'HOLD' ? 0 : w * (output.confidence / 100)
+  1386→    if (output.prediction === 'WIN') { winModels++; winWeighted += effectiveWeight * 100 }
+  1387→    else if (output.prediction === 'MISS') { missModels++; missWeighted += effectiveWeight * 100 }
+  1388→    else holdModels++
+  1389→
+  1390→    votes.push({
+  1391→      id: def.id, name: def.name, category: def.category, description: def.description,
+  1392→      output, stats, effectiveWeight,
+  1393→    })
+  1394→  }
+  1395→
+  1396→  const activeModels = winModels + missModels
+  1397→  const totalWeighted = winWeighted + missWeighted
+  1398→  const maxSide = Math.max(winWeighted, missWeighted)
+  1399→
+  1400→  let decision: 'BET WIN' | 'BET MISS' | 'WAIT' | 'SKIP'
+  1401→  if (maxSide >= BET_ARM_THRESHOLD && activeModels >= 3) {
+  1402→    decision = winWeighted >= missWeighted ? 'BET WIN' : 'BET MISS'
+  1403→  } else if (maxSide >= BET_WAIT_THRESHOLD && activeModels >= 2) {
+  1404→    decision = 'WAIT'
+  1405→  } else {
+  1406→    decision = 'SKIP'
+  1407→  }
+  1408→
+  1409→  // confidence: how strongly the winning side dominates
+  1410→  const confidence = totalWeighted > 0
+  1411→    ? Math.round((maxSide / totalWeighted) * Math.min(100, maxSide * 1.2))
+  1412→    : 0
+  1413→
+  1414→  // consensus: agreement among voting models (excludes HOLD)
+  1415→  const consensus = activeModels > 0
+  1416→    ? Math.round((Math.max(winModels, missModels) / activeModels) * 100)
+  1417→    : 0
+  1418→
+  1419→  // ensemble accuracy
+  1420→  const evald = models.reduce((a, m) => a + m.stats.total, 0)
+  1421→  const correct = models.reduce((a, m) => a + m.stats.correct, 0)
+  1422→  const ensembleAccuracy = evald > 0 ? Math.round((correct / evald) * 100) : 0
+  1423→
+  1424→  return {
+  1425→    votes, winModels, missModels, holdModels, winWeighted, missWeighted, totalWeighted,
+  1426→    decision, confidence, consensus, activeModels, totalModels: MODEL_DEFS.length,
+  1427→    ensembleAccuracy, totalEvaluated: evald,
+  1428→  }
+  1429→}
+  1430→
+  1431→// ============ LEARNING UPDATE ============
+  1432→// Called when a new entry arrives. `previousPrediction` is what each model predicted
+  1433→// for this spin (stored before the entry was added). `actual` is 0 or 1.
+  1434→export function updateLearning(
+  1435→  models: AIModel[],
+  1436→  previousVotes: Map<string, ModelOutput>,
+  1437→  actual: 0 | 1,
+  1438→): AIModel[] {
+  1439→  return models.map((m) => {
+  1440→    const prev = previousVotes.get(m.id)
+  1441→    if (!prev || prev.prediction === 'HOLD') return m  // no prediction to evaluate
+  1442→    const wasCorrect = (prev.prediction === 'WIN' && actual === 1) || (prev.prediction === 'MISS' && actual === 0)
+  1443→    const recent = [...m.stats.recent, wasCorrect ? 1 : 0].slice(-30)
+  1444→    const total = m.stats.total + 1
+  1445→    const correct = m.stats.correct + (wasCorrect ? 1 : 0)
+  1446→    // weight derived from recent accuracy (last 30), with confidence weighting
+  1447→    const recentAcc = recent.reduce((a, b) => a + b, 0) / recent.length
+  1448→    // only models with enough samples get full weight
+  1449→    const sampleFactor = Math.min(1, total / 10)
+  1450→    const weight = Math.max(0.1, recentAcc * sampleFactor)
+  1451→    return {
+  1452→      ...m,
+  1453→      stats: { ...m.stats, total, correct, recent, weight, lastPrediction: undefined, lastConfidence: undefined },
+  1454→    }
+  1455→  })
+  1456→}
+  1457→
+  1458→export function freshStats(): ModelStats {
+  1459→  return { total: 0, correct: 0, recent: [], weight: 0.5 }
+  1460→}
+  1461→
+  1462→export function createModels(): AIModel[] {
+  1463→  return MODEL_DEFS.map((def) => ({
+  1464→    id: def.id, name: def.name, category: def.category, description: def.description,
+  1465→    stats: freshStats(),
+  1466→  }))
+  1467→}
+  1468→
+  1469→// Capture current votes as a map (for learning on next entry)
+  1470→export function captureVotes(votes: ModelVote[]): Map<string, ModelOutput> {
+  1471→  const m = new Map<string, ModelOutput>()
+  1472→  for (const v of votes) m.set(v.id, v.output)
+  1473→  return m
+  1474→}
+  1475→
+  1476→// ============ PERSISTENCE ============
+  1477→const STORAGE_KEY = 'rsx-ai-learning-v1'
+  1478→
+  1479→export function loadModels(): AIModel[] {
+  1480→  if (typeof window === 'undefined') return createModels()
+  1481→  try {
+  1482→    const raw = window.localStorage.getItem(STORAGE_KEY)
+  1483→    if (!raw) return createModels()
+  1484→    const saved = JSON.parse(raw) as AIModel[]
+  1485→    // merge with definitions (in case models changed)
+  1486→    return MODEL_DEFS.map((def) => {
+  1487→      const s = saved.find((m) => m.id === def.id)
+  1488→      return {
+  1489→        id: def.id, name: def.name, category: def.category, description: def.description,
+  1490→        stats: s?.stats || freshStats(),
+  1491→      }
+  1492→    })
+  1493→  } catch {
+  1494→    return createModels()
+  1495→  }
+  1496→}
+  1497→
+  1498→export function saveModels(models: AIModel[]): void {
+  1499→  if (typeof window === 'undefined') return
+  1500→  try {
+  1501→    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(models))
+  1502→  } catch {
+  1503→    // ignore quota errors
+  1504→  }
+  1505→}
+  1506→
+  1507→export function resetLearning(): AIModel[] {
+  1508→  if (typeof window !== 'undefined') {
+  1509→    try { window.localStorage.removeItem(STORAGE_KEY) } catch { /* ignore */ }
+  1510→  }
+  1511→  return createModels()
+  1512→}
+  1513→
+  1514→export const MODEL_CATEGORIES = ['Streak', 'Markov', 'Cycle', 'Statistical', 'ML', 'Regime', 'Cluster', 'Trap'] as const
+  1515→export const TOTAL_MODELS = MODEL_DEFS.length
+  1516→

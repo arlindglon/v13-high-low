@@ -1,0 +1,300 @@
+
+---
+Task ID: 1
+Agent: Explore (code-review)
+Task: Deep code-review of Roulette HIGH/LOW prediction app — find root causes of "final prediction misses very often"
+
+Work Log:
+- Read all 7 target files (final-prediction-engine.ts, ai-ensemble.ts, confidence-gate.ts, ai-combined-engine.ts, route.ts, final-prediction/route.ts, final-prediction-store.ts) plus dependencies (meta-learner.ts, trend-analyzer.ts, pattern-engine.ts, roulette-engine-adapter.ts, confidence-calibrator.ts, engine-registry.ts, init.ts, engines/types.ts, roulette/prediction-cache.ts, roulette/engine.ts, page.tsx).
+- Traced the full pipeline: spins → engine.addSpin → engine internal ensemble (P2) → finalPredictionEngine.predict (3-engine AI combined + gate, computed but UNUSED for color) → server updateFinalPredictionStore → client fuses engine's `prediction.combined.color` with 83-model `sxEnsemble.decision` → user-visible Final Prediction.
+- Verified prediction-cache.ts is NOT wired into route.ts (dead code, no stale-cache risk).
+- Verified labels are consistent ('low'/'high' lowercase in code, 'LOW'/'HIGH' via toUpperCase for display — no swap bug).
+
+Stage Summary:
+Pipeline (data flow):
+1. User clicks a number → POST /api/roulette {action:'addSpin', number}.
+2. Server: `engine.addSpin(number)` records the spin, evaluates the PREVIOUS prediction (P1), then generates the NEXT prediction (P2) using the engine's internal 12-system ensemble (pattern3, pattern2, markov1/2, bayesian, gap, frequency, oscillation, streak, hot, recovery, adaptive, survivorX). Returns `result.prediction.combined.color` + `combined.confidence`.
+3. Server ALSO computes `ensembleResult = finalPredictionEngine.predict(allSpins)` — a SEPARATE 3-engine pipeline (RouletteEngineAdapter + XGBoostEngineAdapter + PatternEngine) through the Meta Learner + Confidence Gate. This is returned as `ensemble` in the response.
+4. Server's `updateFinalPredictionStore()` ALSO writes a "simplified SX" version of the Final Prediction (last-5-color majority → BET WIN/MISS fusion with `prediction.combined.color`) to the in-memory store.
+5. Client receives response, runs the 83-model Survivor X ensemble (`runEnsemble`) on `sxBits` (engine's past WIN/MISS outcomes as 1/0), then FUSES:
+   - SX raw.decision → (optionally inverted via sxInvert) → displayDecision
+   - displayDecision = 'BET WIN' → Final color = `prediction.combined.color` (engine's P2)
+   - displayDecision = 'BET MISS' → Final color = OPPOSITE of `prediction.combined.color`
+   - displayDecision = 'WAIT'/'SKIP' → Final color = `prediction.combined.color`, action = WAIT/SKIP
+   - (Post-lock aggression boost: WAIT → BET when modeLocked && !recoveryMode)
+6. Client POSTs the fused Final Prediction to /api/final-prediction (overwrites server's simplified version).
+7. Next spin: client uses `prevFinalPredictionRef.current` to evaluate the previous Final Prediction against the actual color → updates finalStats (wins/losses/streak).
+
+================================================================================
+ROOT CAUSES — WHY FINAL PREDICTION MISSES VERY OFTEN
+================================================================================
+
+【CRITICAL #1】 The entire AI-Combined + Confidence-Gate + Meta-Learner pipeline is computed but its COLOR is NOT used in the user-visible Final Prediction.
+- File: src/app/page.tsx:744 — `const aiColor = prediction.combined.color;`
+- The client fuses the ENGINE's internal P2 color (12-system weighted vote from roulette/engine.ts) with SX. The 3-engine AI-Combined pipeline (`ensembleResult.combined.prediction` from RouletteEngineAdapter + XGBoostEngineAdapter + PatternEngine) is returned in the response but only displayed in a side panel — never used to determine the final color.
+- Fix: Use `data.ensemble?.aiCombined?.prediction ?? prediction.combined.color` for the AI color in page.tsx:744. This actually leverages the Meta-Learner's dynamic weighting + engine agreement + trend injection that the whole infrastructure exists for.
+
+【CRITICAL #2】 Client's SX fusion IGNORES the engine's confidence — it ALWAYS bets when SX says WIN or MISS, even when the engine's confidence is 0.40 (no signal).
+- File: src/app/page.tsx:753-765 — `if (displayDecision === 'BET WIN') return { color: aiColor, action: 'BET', ... }; if (displayDecision === 'BET MISS') return { color: opposite, action: 'BET', ... };`
+- The engine's `combinedConf` floor is 0.40 (engine.ts:758), so "no signal" still looks like 0.40. The ConfidenceGate would SKIP at <0.60, but the client bypasses the gate entirely.
+- Fix: Pass `prediction.combined.confidence` (or `ensemble.betAction`) into the fusion. If betAction === 'SKIP' or confidence < 0.60 → force action='SKIP' regardless of SX.
+
+【CRITICAL #3】 SX's BET_ARM_THRESHOLD (50) is far too low — SX almost always says BET WIN or BET MISS, rarely WAIT/SKIP.
+- File: src/lib/ai-ensemble.ts:1368 — `const BET_ARM_THRESHOLD = 50`
+- With 83 models each contributing `weight × confidence/100 × 100` to the weighted score, even ~3 mediocre models voting the same way easily exceeds 50. So SX produces BET ~90%+ of the time.
+- Combined with #2 above, the user is almost always betting — on low-confidence engine calls.
+- Fix: Raise BET_ARM_THRESHOLD to ~150-200, or scale by total model count.
+
+【CRITICAL #4】 `finalPredictionEngine.learn()` feeds the SAME prevPredColor to ALL engines — Meta-Learner never differentiates between engines.
+- File: src/app/api/roulette/route.ts:370-378 —
+  ```
+  const enginePredictions: Record<string, Color> = {};
+  for (const eng of engineRegistry.getAll()) {
+    enginePredictions[eng.id] = prevPredColor;  // SAME color for ALL engines
+  }
+  finalPredictionEngine.learn(allSpinsForEnsemble.slice(0, -1), actualColor, enginePredictions, ...);
+  ```
+- The actual per-engine predictions are stored in `engineState.prevEnsembleResult.combined.engineOutputs` (each eo.color). Should use those.
+- Result: RouletteEngineAdapter, XGBoostEngineAdapter, and PatternEngine all get IDENTICAL accuracy stats → Meta-Learner's "bestEngine", "recentPerformance", "recommendedWeights" all collapse to equal weights → no actual learning happens.
+- Same bug at route.ts:385-389 (championChallenger.updateOutcome) — all engines get the same wasCorrect flag.
+- Fix: Build `enginePredictions` from `engineState.prevEnsembleResult.combined.engineOutputs` (map `engineId` → `eo.color`).
+
+【CRITICAL #5】 Confidence calibration is applied AFTER the ConfidenceGate has already made its decision — gate uses UNCALIBRATED confidence, response shows CALIBRATED.
+- File: src/app/api/roulette/route.ts:393-404 —
+  ```
+  ensembleResult = finalPredictionEngine.predict(allSpinsForEnsemble, ...);  // gate runs here with raw conf
+  ...
+  calibrationResult = confidenceCalibrator.calibrate(ensembleResult.combined.confidence, recentAcc);
+  ensembleResult.combined.confidence = calibrationResult.calibratedConfidence;  // overwritten AFTER gate
+  ```
+- So `ensembleResult.betAction` (BET/WAIT/SKIP) was computed with the RAW confidence, but the displayed confidence is the CALIBRATED one. The two can disagree: e.g., raw=0.79→BET, calibrated=0.72→would be BET_MEDIUM.
+- Fix: Run calibration BEFORE the gate, or re-run the gate after calibration.
+
+【CRITICAL #6】 System is structurally ANTI-TREND for streaks ≥3-5 — it predicts reversals that real roulette doesn't honor (spins are independent).
+- src/lib/engines/trend-analyzer.ts:211-216 — `STREAK_LOW: trendPrediction = streakLength >= 5 ? 'high' : 'low';` (≥5 → bet against streak)
+- src/lib/engines/pattern-engine.ts:212-227 — `detectStreakPattern`: streak <5 → follow, ≥5 → bet break (opposite)
+- src/lib/engines/ai-combined-engine.ts:124-130 — streaks ≥4 → confidence *= 0.88; ≥6 → confidence *= 0.75 (penalize trend-following)
+- src/lib/roulette/engine.ts:752-755 — `if (consecutiveMisses >= STRONG_RECOVERY_THRESHOLD (3)) combinedColor = opposite(this.lastPredictedColor);` — after 3 misses, force OPPOSITE of last pick.
+- Real roulette spins are independent; the probability of a streak continuing is the same as it ending. The system systematically bets against any streak ≥3, which makes it miss whenever a streak continues (which is ~50% of the time).
+- Fix: Remove or relax the streak-break logic. Either follow streaks longer (e.g., ≥8 instead of ≥5) or remove the manual reversal bias entirely. The "recovery override" in engine.ts:752-755 is especially bad — it's pure gambler's fallacy.
+
+【CRITICAL #7】 The engine's "recovery override" (after 3 misses, force OPPOSITE of last pick) + SX's "BET MISS = invert AI color" interact pathologically.
+- After 3 misses, engine forces opposite color (essentially random). SX sees the misses in `sxBits` and likely predicts "BET MISS" (its miss-continuation models fire). Client then INVERTS the already-inverted color → back to the original direction → if the engine's "recovery" guess was wrong (50/50), the double-invert is also wrong.
+- Net: during losing streaks, the system thrashes between colors with no real signal.
+- Fix: When `recoveryMode` is active, force action='SKIP' for 1-2 spins instead of betting.
+
+【MAJOR #8】 Server's `updateFinalPredictionStore` uses a SIMPLIFIED SX (last-5-color majority) that has nothing to do with the actual 83-model ensemble.
+- File: src/app/api/roulette/route.ts:224-244
+- This is normally overwritten by the client's POST to /api/final-prediction, but during the window between server-write and client-POST (or if the POST fails), the GET /api/final-prediction returns the wrong record.
+- The simplified SX also uses a different fusion rule than the client (e.g., it doesn't respect sxInvert, doesn't have the post-lock aggression boost).
+- Fix: Either remove the server-side simplified SX entirely (let the store be empty until the client POSTs), or compute it using the SAME logic as the client (extract SX logic into a shared module).
+
+【MAJOR #9】 ` RouletteEngineAdapter.predict(spins)` IGNORES its `spins` argument and just returns `engine.getCurrentPrediction()`.
+- File: src/lib/engines/roulette-engine-adapter.ts:40-58 — `const prediction = this.engine.getCurrentPrediction();`
+- This means the RouletteEngineAdapter inside the 3-engine AI-Combined pipeline just echoes the engine's internal P2 — it does NOT provide an independent signal. So the "3-engine ensemble" is really just (engine's P2) + XGBoost + PatternEngine — only 2 independent signals, plus a duplicate.
+- The Meta-Learner weights this duplicate as if it were independent, distorting the vote.
+- Fix: Either remove RouletteEngineAdapter from the registry (it's redundant), or have it produce an independent prediction from `spins`.
+
+【MAJOR #10】 Two different `getBetAction` functions with different thresholds coexist.
+- src/lib/roulette/engine.ts:51-61 — `BET_THRESHOLD=0.56, WAIT_THRESHOLD=0.50` (lenient)
+- src/lib/engines/types.ts:251-279 — `BET=0.78, BET_MEDIUM=0.68, WAIT=0.60` (strict)
+- route.ts:297 uses the LENIENT one for the top-level `betAction` field in the response. The strict one is used inside `confidenceGate.evaluate()` for `ensemble.betAction`. The client's SX fusion uses NEITHER (it uses SX's decision directly).
+- Fix: Consolidate to one getBetAction. Decide whether the user wants more bets (lenient) or higher-precision bets (strict). The strict one is more aligned with the "BET only when engines agree + high confidence" policy.
+
+【MAJOR #11】 SX's `sxBits` is derived from `history` (engine's WIN/MISS), so SX's 83 models are actually predicting the ENGINE's correctness, not the next spin's color.
+- File: src/app/page.tsx:571-575 — `sxBits = history.filter(WIN/MISS).map(isWin ? 1 : 0)`
+- SX's models (Streak, Markov, Cycle, Statistical, etc.) are general-purpose binary-sequence predictors. They find patterns in the engine's WIN/MISS sequence. But the engine's WIN/MISS sequence is itself a function of the wheel + the engine's prediction logic. If the engine has no edge, sxBits ≈ random 50/50, and SX's models can't find signal.
+- The fusion rule "SX says MISS → invert AI color" only works IF SX can predict engine failures better than chance. With random sxBits, SX is also random — so the invert decision is coin-flip.
+- Fix: Either (a) feed SX the actual color bits (0=LOW, 1=HIGH) instead of engine WIN/MISS, so SX predicts the WHEEL's next color directly; or (b) only enable SX inversion when SX's own ensembleAccuracy is above some threshold (e.g., 55%+).
+
+【MAJOR #12】 "Post-lock aggression boost" upgrades WAIT → BET — increasing bet volume on weak signals.
+- File: src/app/page.tsx:772-781 — `if (modeLocked && !recoveryMode && displayDecision === 'WAIT') return { color: aiColor, action: 'BET', source: 'AI + SX:WAIT→BET (locked aggression)' };`
+- This is intended to "bet more often after a good lock" but it bets on WAIT signals (which by definition are weak). If the lock was a false positive, this multiplies losses.
+- The auto-unlock only fires after 5+ misses in 8 bets — so up to 8 bad bets before escape.
+- Fix: Remove the WAIT→BET upgrade, or only apply it when SX's confidence is high (e.g., >70).
+
+【MINOR #13】 `recordOutcome` in confidence-calibrator pushes to `recentConfidences` twice (once in `calibrate`, once in `recordOutcome`).
+- File: src/lib/engines/evaluation/confidence-calibrator.ts:68 and 85
+- Double-tracking skews the calibration stats.
+- Fix: Pick one place to track.
+
+【MINOR #14】 Meta-learner's `weightMultiplier` is applied multiplicatively AND `trend alignment` is already in the score (40%) — trend-aligned engines get double-boosted.
+- File: src/lib/engines/meta-learner.ts:185 (40% trend alignment in score) AND 239-243 (`score *= trend.weightMultiplier`)
+- Trend weightMultiplier is 1.5 for VERY_STRONG trends. So a trend-aligned engine with score 0.7 becomes 0.7 × 1.5 = 1.05 (before normalization). Engines that don't align get ×(2-1.5)=×1.5 PENALTY... wait, that's a BOOST not a penalty: `score *= (2 - trend.weightMultiplier)`. For weightMultiplier=1.5, penalty factor = 0.5 → engines that don't align get ×0.5. OK that's a penalty.
+- But still: trend alignment is counted TWICE (once as 40% of score, once as multiplier). Over-weights trend.
+- Fix: Use either the 40% score component OR the multiplier, not both.
+
+【MINOR #15】 `trendAnalyzer.isAlternating` requires only 4 spins to flip to ALTERNATING type — too easy.
+- File: src/lib/engines/trend-analyzer.ts:275-281 — `if (colors.length < 4) return false;`
+- Combined with line 137 (`if (this.isAlternating(colors.slice(-6))) type = 'ALTERNATING';`), a 6-spin alternating window (which can occur randomly with prob ~1.6%) triggers ALTERNATING mode → predict opposite of last → if the wheel was actually streaking, miss.
+- Fix: Require longer windows (e.g., 8-10 spins) for ALTERNATING classification.
+
+【MINOR #16】 `PatternEngine.detectMirror` divides colors in half and checks reverse symmetry, but the "next" prediction is `firstHalf[last]` INVERTED — which is just `secondHalf[0]` inverted. This is essentially "predict the OPPOSITE of the most recent color" when a mirror is detected — pure mean-reversion.
+- File: src/lib/engines/pattern-engine.ts:163-179 — `const next: Color = firstHalf[firstHalf.length - 1] === 'low' ? 'high' : 'low';`
+- This is a deterministic reversal bet whenever a mirror window is found, regardless of context. Mirror windows occur by chance frequently.
+- Fix: Lower confidence from 0.68 to ~0.55, or require the mirror to span a longer window.
+
+================================================================================
+ANSWERS TO SPECIFIC QUESTIONS
+================================================================================
+
+A. Final prediction fusion logic:
+- The FINAL HIGH/LOW decision is made CLIENT-SIDE (page.tsx:730-790) by fusing:
+  1. `prediction.combined.color` (engine's internal 12-system ensemble, from /api/roulette response)
+  2. `sxEnsemble.decision` (client-side 83-model SX ensemble on sxBits)
+  3. `sxInvert` (auto-locked normal/inverted mode)
+  4. `modeLocked` + `recoveryMode` (post-lock aggression boost)
+- The server's `finalPredictionEngine.predict()` (3-engine AI Combined + Confidence Gate + Meta Learner) is computed and returned in `response.ensemble` but its COLOR is NOT used in the user-visible Final Prediction.
+- Weights/thresholds: All hardcoded. SX thresholds (BET_ARM=50, BET_WAIT=25), engine's getBetAction (0.56/0.50), ConfidenceGate (0.78/0.68/0.60 with engine agreement), trend boost (0.10×strength), agreement boost (1.18×), split penalty (0.65×).
+- Bias toward LOW or HIGH: NO explicit bias. The engine's `lowProb >= 0.5 ? 'low' : 'high'` (engine.ts:728) breaks ties toward LOW, but this only matters when lowScore===highScore exactly.
+
+B. Confidence gate:
+- BET requires confidence ≥0.78 AND ≥2/3 engines agreeing on the winning color.
+- BET_MEDIUM: 0.68-0.77 with majority agreement.
+- WAIT: 0.60-0.67 (or 0.56-0.67 when trend-aligned).
+- SKIP: <0.60 (or <0.56 trend-aligned).
+- Adaptive: when trend aligns + strength ≥0.55 + !isChanging → thresholds lower to 0.72/0.64/0.56. When misaligned or changing → raise to 0.82/0.72/0.62.
+- Could the gate be too aggressive? NO — if anything it's BYPASSED by the client's SX fusion. The gate would SKIP most predictions (confidence rarely reaches 0.78), but the client bets anyway based on SX.
+- Could it be too lenient? NO — the gate is strict, the problem is it's ignored.
+- VERDICT: The gate's thresholds are reasonable; the issue is the client bypasses them entirely.
+
+C. AI Combined engine (ai-combined-engine.ts — actually ai-combined-engine.ts, not ai-ensemble.ts):
+- Combines 3 sub-engines registered in engineRegistry: RouletteEngineAdapter, XGBoostEngineAdapter, PatternEngine (init.ts:32-34).
+- Score combination: `lowScore += (output.color === 'low' ? output.confidence : 1-output.confidence) × weight; highScore += ...` — correct.
+- Weights come from Meta Learner (normalized to sum=1, clamped to [0.1, 0.7], re-normalized after clamp).
+- No normalization bug, no sign error, weights sum correctly.
+- BUT: the engine agreement boost (1.18×) + trend boost (additive 0.10×strength×trendConfidence) + streak penalty (0.75-0.88×) can compound unpredictably. The trend boost adds to ONE side only (line 84-89), which skews the ratio non-linearly.
+- CRITICAL ISSUE: RouletteEngineAdapter just echoes the engine's lastPrediction (it doesn't re-predict from spins), so the 3-engine ensemble is effectively 2-engine + 1 duplicate.
+
+D. Survivor X:
+- SX = the client-side 83-model ensemble in src/lib/ai-ensemble.ts. Models span 8 categories: Streak, Markov, Cycle, Statistical, ML, Regime, Cluster, Trap.
+- Each model predicts WIN / MISS / HOLD with confidence 0-100 on the bit sequence (1=engine won last spin, 0=engine missed).
+- `runEnsemble` aggregates: `winWeighted = Σ(weight × conf/100 × 100)` for WIN voters; same for MISS. Decision = BET WIN/MISS if maxSide ≥50 AND ≥3 active models; WAIT if ≥25 AND ≥2; else SKIP.
+- SX combined with AI: page.tsx:730-790 — SX's displayDecision (after sxInvert) drives the fusion:
+  - BET WIN → Final = AI color (keep)
+  - BET MISS → Final = OPPOSITE of AI color (invert)
+  - WAIT/SKIP → Final = AI color, action = WAIT/SKIP
+- "AI + SX: BET WIN" means SX agreed with the AI's color (don't invert). "AI↔ + SX: BET MISS" means SX disagreed (invert). The sxInvert flag flips WIN↔MISS before this rule, so in "inverted mode" SX saying WIN actually means invert.
+
+E. Why predictions miss — root causes (ranked):
+1. CRITICAL #6: System is structurally anti-trend (predicts reversals after 3-5 streaks) — misses whenever a streak continues.
+2. CRITICAL #2 + #3: Client bypasses confidence gate and bets on low-confidence engine predictions whenever SX says WIN/MISS (which is ~90% of the time due to low SX threshold).
+3. CRITICAL #4: Meta-Learner never learns because all engines get the same prevPredColor — so even the "adaptive" weighting is broken.
+4. CRITICAL #7: Recovery override + SX inversion interact pathologically during losing streaks.
+5. CRITICAL #1: The actual AI-Combined pipeline (the one with proper engine agreement + trend logic) isn't used for the user-visible color — the engine's internal P2 (with all its anti-trend biases) is.
+6. MAJOR #11: SX is trained on engine WIN/MISS bits, not on color bits — so SX can't actually predict the wheel, only the engine's correctness (which is ~50% with no edge).
+
+DOES THE SYSTEM FOLLOW THE TREND?
+- For SHORT streaks (2-4): YES — trend analyzer, pattern engine, and engine's weighted vote all follow the streak.
+- For LONG streaks (5+): NO — the system explicitly reverses (trend-analyzer.ts:211-216, pattern-engine.ts:212-227, engine.ts:752-755 recovery override). It also penalizes confidence on streaks ≥4 (ai-combined-engine.ts:124-130).
+- Net effect: the system FOLLOWS trends for 2-4 spins, then BETS AGAINST the trend at exactly the moment the streak is most likely to continue (since spins are independent, a 5-streak has the same continuation probability as a 1-streak: ~50%).
+- This is the single biggest structural issue.
+
+IS THE CONFIDENCE GATE THRESHOLD REASONABLE?
+- YES, the gate itself (0.78 BET, 0.68 BET_MEDIUM, 0.60 WAIT, with 2/3 engine agreement) is reasonable for high-precision betting.
+- BUT the gate is BYPASSED by the client's SX fusion — the user bets whenever SX says WIN/MISS, regardless of the gate's decision.
+- So the gate's strictness is irrelevant in practice. Fix #2 (pass confidence/betAction into the fusion) would make the gate actually matter.
+
+================================================================================
+NEXT ACTIONS (recommended order)
+================================================================================
+1. Fix #4 (per-engine predictions in learn) — unblocks all Meta-Learner learning.
+2. Fix #1 (use ensemble.aiCombined.prediction as the AI color in page.tsx:744) — actually leverages the AI-Combined pipeline.
+3. Fix #2 + #3 (client respects confidence gate; raise SX threshold) — stops betting on low-confidence signals.
+4. Fix #6 (remove or relax streak-break logic) — stop betting against trends.
+5. Fix #5 (calibrate BEFORE gate, not after) — makes gate decisions match displayed confidence.
+6. Fix #7 (force SKIP in recovery mode, not bet) — stops thrashing during losing streaks.
+7. Fix #11 (feed SX the color bits, not engine WIN/MISS) — gives SX a real signal to predict.
+
+Files modified: NONE (research only).
+
+================================================================================
+TASK 2 — DEEP DIVE: trend-analyzer / adaptive-learner / pattern-engine / meta-learner / confidence-calibrator / error-analyzer / engine.ts (trend+pattern+recovery)
+================================================================================
+
+---
+Task ID: 2
+Agent: Explore (code-review, deep-dive on trend + self-learning)
+Task: Analyze the 7 named files in depth. Specifically answer: (A) Does the system follow the trend? (B) Is self-learning actually working or broken? Plus per-module findings on pattern-engine, meta-learner, confidence-calibrator, error-analyzer.
+
+Work Log:
+- Read in full: trend-analyzer.ts (304 LOC), adaptive-learner.ts (1592 LOC, read in 4 chunks), pattern-engine.ts (355 LOC), engines/meta-learner.ts (384 LOC), confidence-calibrator.ts (119 LOC), error-analyzer.ts (196 LOC), engine.ts (1067 LOC — read constants + types + every subsystem + addSpin + generatePrediction + helpers).
+- Cross-referenced every `this.meta.*`, `this.adaptive.*`, `metaLearner.*`, `confidenceCalibrator.*`, `recordOutcome`, `recordPatternOutcome`, `systemWeights`, `noiseFilter`, `currentWeights`, `recentEnginePredictions`, `shouldUpdateWeights`, `getWeights` call site to verify what is actually wired vs dead code.
+- Re-confirmed route.ts:370-373 (same prevPredColor for all engines) and the route.ts:382 calibration-record bug.
+- Files modified: NONE (research only).
+
+Stage Summary:
+
+================================================================================
+KEY NEW DISCOVERY — TWO DIFFERENT "AdaptiveLearner" CLASSES; THE 1592-LINE ONE IS DEAD CODE IN PRODUCTION
+================================================================================
+
+The file `src/lib/roulette/adaptive-learner.ts` (1592 lines, the "True Self-Learning Engine" with feature weights, context memory, prevention rules, exploration/epsilon-greedy, etc.) is **NOT IMPORTED by the real prediction engine**. It is imported only by:
+  1. Itself (the `SimulationEngine` A/B test class at the bottom of the same file)
+  2. `src/app/page.tsx` (only to render the "Live AdaptiveLearner Metrics" panel and trigger `/api/roulette runSimulation`)
+  3. `src/lib/engines/roulette-engine-adapter.ts` (only mentioned in a docstring, not imported)
+
+The actual engine (`src/lib/roulette/engine.ts`) uses its OWN tiny internal class also named `AdaptiveLearner` (engine.ts:384-435, ~50 lines). It is a simple Map<contextKey, {low, high, total}> with epsilon-greedy. NONE of the elaborate machinery in adaptive-learner.ts (feature weights, progressive penalties, prevention rules, root-cause pruning, self-adjusting thresholds) affects real predictions.
+
+→ User-visible "AdaptiveLearner" UI panel and the 10K-spin A/B simulation both use the BIG dead-code class — they show metrics for a system that IS NOT RUNNING in production. Misleading.
+
+================================================================================
+A. TREND FOLLOWING — DOES THE SYSTEM FOLLOW THE TREND?
+================================================================================
+
+Trend analyzer DETECTS streaks and momentum correctly (trend-analyzer.ts:117-127 streak counter, 152-174 strength calc, 188-199 momentum).
+
+EXACT DECISION RULE — trend-analyzer.ts:210-235 (the `trendPrediction` switch):
+  • STREAK_LOW  (3+ LOWs in a row): streakLength < 5 → predict 'low' (FOLLOW); streakLength ≥ 5 → predict 'high' (REVERSE)  [line 212]
+  • STREAK_HIGH (3+ HIGHs in a row): streakLength < 5 → predict 'high' (FOLLOW); streakLength ≥ 5 → predict 'low' (REVERSE)  [line 215]
+  • LOW_DOMINANT  (w20.rate ≥ 0.60): predict 'low' unless direction='FALLING' (then 'high')  [line 218]
+  • HIGH_DOMINANT (w20.rate ≤ 0.40): predict 'high' unless direction='RISING' (then 'low')  [line 221]
+  • ALTERNATING  (last 6 alternate): predict opposite of last  [line 224]
+  • TRANSITIONING: predict the new direction (delta > 0 → 'low')  [line 228]
+  • MIXED: predict by momentumValue sign  [line 233]
+
+MEAN-REVERSION HARDCODED AT STREAK ≥ 5 in 3 places:
+  1. trend-analyzer.ts:212,215 — `streakLength >= 5 ? opposite : same`
+  2. pattern-engine.ts:212,220 — `detectStreakPattern`: `if (run < 5) follow; else bet break (opposite)`
+  3. engine.ts:876-877 — `predictStreak`: `if (run < 5) return { color: last, ... }; return { color: opposite(last), confidence: 0.6 };`
+
+NOTE: the trend analyzer's STREAK type only fires at streakLength ≥ 3 (trend-analyzer.ts:133). So for streaks of length 3-4, the system FOLLOWS. At length 5+, it BETS AGAINST.
+
+ADDITIONAL ANTI-TREND OVERRIDES in the engine that produces the user-visible color:
+  • engine.ts:752-755 — RECOVERY OVERRIDE: `if (consecutiveMisses >= STRONG_RECOVERY_THRESHOLD (3)) combinedColor = opposite(this.lastPredictedColor); combinedConf *= 1.1;` — after 3 misses, force OPPOSITE of last pick AND bump confidence. Pure gambler's-fallacy reversal.
+  • engine.ts:892-899 — `predictRecovery`: gap-based; fallback `opposite(this.lastPredictedColor)` with conf 0.55.
+  • engine.ts:857-865 — `predictOscillation`: if last 4 alternate, predict opposite of last.
+  • ai-combined-engine.ts:123-130 — streaks ≥4 → confidence ×= 0.88; ≥6 → confidence ×= 0.75 (penalize trend-following).
+  • pattern-engine.ts:163-179 — `detectMirror`: deterministic `opposite(last)` whenever a mirror window is detected.
+
+TREND-FOLLOWING components (also present, but partially cancelled by the above):
+  • engine.ts:845-855 — `predictFrequency`: if |low-high| ≥ 2 in last 10, follow majority.
+  • engine.ts:880-890 — `predictHot`: if ≥7 of last 10 are one color, follow it (conf 0.7).
+  • engine.ts:867-878 — `predictStreak`: follows streak for run 3-4.
+  • ai-combined-engine.ts:80-90 — mild trend signal injection (×0.10) when trend strength ≥ 0.55 and !isChanging.
+  • engines/meta-learner.ts:178-189 — 40% of meta score is trend alignment.
+
+VERDICT — Is the system following the trend or betting against it?
+  • For SHORT streaks (3-4): FOLLOWS. predictStreak, predictHot, predictFrequency, trendPrediction all align.
+  • For LONG streaks (≥5): BETS AGAINST. Three independent hardcoded reversals fire (trend-analyzer:212/215, pattern-engine:212/220, engine.ts:877). The system PENALIZES its own confidence on streaks ≥4 (ai-combined-engine.ts:124-128).
+  • After 3 consecutive misses: BETS AGAINST its own last pick (engine.ts:752-755 recovery override), regardless of what the actual trend is.
+  • Real roulette spins are independent (P(continue) = P(break) ≈ 48.6%); the hardcoded switch at streak=5 means the system is systematically wrong on ~50% of long streaks, AND it has lowered confidence on the ones it does follow.
+  • NET: the system is structurally anti-trend for the most predictable-to-detect case (long streaks). This is the single biggest structural issue, confirming Task 1's CRITICAL #6.
+
+================================================================================
+B. SELF-LEARNING / ADAPTIVE LEARNER — IS IT ACTUALLY WORKING OR BROKEN?
+================================================================================
+
+There are THREE separate "learning" subsystems. ALL THREE ARE BROKEN OR DEAD:
+
+------- (B1) The 1592-line adaptive-learner.ts — DEAD CODE IN PRODUCTION -------
+  • Only used by `SimulationEngine` (in-file A/B test) and the UI panel.
+  • Not imported by engine.ts, route.ts, or any prediction-producing code path.
+  • Even if it WERE wired in, it operates on DOZENS (D1/D2/D3), not HIGH/LOW — would need an adapter.
+  • Contains multiple internal bugs that would prevent it from learning even if wired in:
+    - seedPrng (adaptive-learner.ts:198-206) references fields that DO NOT EXIST on ContextVector: `context.currentDozen`, `context.previousDozen`, `context.streakType`, `context.streakLength`, `context.winRate`. All evaluate to `undefined`, `| 0` makes them 0 → most of the seed entropy is lost. The "deterministic PRNG" is reproducible only by accident.
+    - computeBaseScores (line 535-583) uses `fw.emaAccuracy` and `fw.totalEvidence` to compute contribution, NEVER `fw.weight`. But updateFeatureWeights (line 743-765) only updates `fw.weight`. So the entire weight-update system has NO EFFECT on scoring.
+    - boostDozenInContext and penalizeDozenInContext (lines 670-682) take an `amount` param but NEVER USE IT — both just hardcode `ema = ema*0.9 + (1.0 or 0.0)*0.1`. All the carefully computed boost amounts (0.15, 0.05, 0.1×mult, 0.2×mult) are discarded.
+    - handleWin/handleLoss (line 401-475) reward/penalize ALL features extracted from the context, not just the ones that actually contributed. A feature that happened to be present but was irrelevant gets the same reward as the one that drove the decision.
+
+------- (B2) engine.ts internal AdaptiveLearner (engine.ts:384-435) — WIRED IN BUT BROKEN -------

@@ -1,0 +1,246 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// Roulette AI Prediction Engine - Persistent Storage
+// ============================================================
+
+/// Every spin entered by users - the core data
+model Spin {
+  id          String   @id @default(cuid())
+  number      Int      // 0-36 roulette number
+  dozen       Int      // 0,1,2,3 - which dozen
+  sessionId   String   // which session entered this
+  createdAt   DateTime @default(now())
+
+  // Relations
+  predictions       Prediction[]  @relation("TriggeredPredictions")
+  verifiedPredictions Prediction[] @relation("VerifiedPredictions")
+}
+
+/// Every prediction made by the AI system
+model Prediction {
+  id                String   @id @default(cuid())
+  spinId            String   // which spin triggered this prediction
+  predictedDozens   String   // JSON array e.g. "[1,2]"
+  patternType       String   // beem, two-dozen, bayesian, etc.
+  confidence        Float    // 0.0 to 1.0
+  source            String   // which system made this prediction
+  systemLabel       String   // system1, system2, system3, combined
+  wasWin            Boolean? // null = pending, true = win, false = miss
+  verifiedAt        DateTime?
+  createdAt         DateTime @default(now())
+
+  // The next spin that verified this prediction
+  verifiedBySpinId  String?
+  verifiedBySpin    Spin?    @relation("VerifiedPredictions", fields: [verifiedBySpinId], references: [id])
+
+  // Which spin triggered this
+  triggerSpin       Spin     @relation("TriggeredPredictions", fields: [spinId], references: [id])
+
+  // Indexes
+  @@index([wasWin])
+  @@index([patternType])
+  @@index([systemLabel])
+  @@index([createdAt])
+}
+
+/// Pattern memory - persistent learning across sessions
+/// Tracks which patterns hit/miss and their learned weights
+model PatternMemory {
+  id               String   @id @default(cuid())
+  patternKey       String   @unique // e.g. "beem:1-2-3:system1"
+  predictedDozens  String   // JSON array e.g. "[1,2]"
+  hitCount         Int      @default(0)
+  missCount        Int      @default(0)
+  weight           Float    @default(1.0)
+  emaWeight        Float    @default(1.0)
+  bayesianPrior    Float    @default(0.333)
+  bayesianPosterior Float   @default(0.333)
+  lastSeenAt       DateTime @default(now())
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  // Miss patterns from this pattern
+  missPatterns     MissPattern[]
+
+  @@index([patternKey])
+}
+
+/// Miss Pattern tracking - WHAT went wrong and WHY
+/// This is the KEY table for preventing future misses
+model MissPattern {
+  id              String   @id @default(cuid())
+  patternMemoryId String   // which pattern this miss belongs to
+  actualDozen     Int      // which dozen actually came
+  predictedDozens String   // what we predicted (JSON array)
+  contextSnapshot String   // JSON: entropy, gap, streak status at time of miss
+  spinSequence    String   // JSON: last 5-10 dozen sequence at time of miss
+  missType        String   // "wrong-dozen", "overconfident", "noise", "streak-break"
+  severity        Float    // 0.0-1.0 how bad was this miss
+  occurrenceCount Int      @default(1) // how many times this exact miss pattern occurred
+  lastOccurredAt  DateTime @default(now())
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  patternMemory   PatternMemory @relation(fields: [patternMemoryId], references: [id])
+
+  @@index([missType])
+  @@index([actualDozen])
+  @@index([occurrenceCount])
+}
+
+/// System performance tracking - which AI system works best when
+model SystemPerformance {
+  id            String   @id @default(cuid())
+  systemName    String   // system1, system2, system3, combined, bayesian, markov...
+  contextKey    String   // patternType:entropy:gap:streak
+  wins          Int      @default(0)
+  total         Int      @default(0)
+  emaWinRate    Float    @default(0.5)
+  lastUpdatedAt DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([systemName, contextKey])
+  @@index([systemName])
+}
+
+/// Global stats - aggregate statistics persisted across sessions
+model GlobalStats {
+  id              String   @id @default(cuid())
+  key             String   @unique // e.g. "totalSpins", "globalWinRate", "bestStreak"
+  value           String   // stored as string, parse on read
+  updatedAt       DateTime @updatedAt
+}
+
+/// Settings - persistent configuration (server URL, XGBoost config, etc.)
+model Settings {
+  id              String   @id @default(cuid())
+  key             String   @unique // e.g. "xgboostServerUrl", "xgboostEnabled", "modelVersion"
+  value           String   // stored as string, parse on read
+  updatedAt       DateTime @updatedAt
+}
+
+/// XGBoost Model Training History - tracks when models were trained
+model XGBoostTrainingLog {
+  id              String   @id @default(cuid())
+  modelVersion    String   // version identifier
+  trainingSpins   Int      // how many spins used for training
+  accuracy        Float    @default(0) // model accuracy on test set
+  features        String   // JSON: list of features used
+  hyperparams     String   // JSON: XGBoost hyperparameters
+  isActive        Boolean  @default(false) // is this the active model?
+  trainedAt       DateTime @default(now())
+}
+
+/// Serialized engine state — preserves full learning state across restarts
+/// (Markov chains, Bayesian priors, pattern memory, adaptive learner, etc.)
+/// so predictions stay consistent instead of replaying from scratch.
+model EngineState {
+  id              String   @id @default(cuid())
+  key             String   @unique // e.g. "engine_state_main", "engine_state_spin_count", "engine_state_chunk_N"
+  value           String   // serialized JSON string (may be very large)
+  updatedAt       DateTime @updatedAt
+}
+
+/// Prediction History — every WIN/MISS result for consistent display across refreshes
+model PredictionHistory {
+  id              String   @id @default(cuid())
+  sessionId       String   // which session entered this
+  uniqueId        Int      // client-side unique id
+  result          String   // "WIN" or "MISS"
+  triggerNumber   Int      // number that triggered the prediction
+  totalNumber     Int      // number that verified it
+  isWin           Boolean
+  explanation     String
+  system1Result   String
+  system2Result   String
+  system3Result   String
+  combinedResult  String
+  patternType     String
+  system1Win      Boolean?
+  system2Win      Boolean?
+  system3Win      Boolean?
+  combinedWin     Boolean?
+  predictedDozens String   // JSON array (legacy dozen) — now stores half code [1=low,2=high]
+  actualDozen     Int      // legacy — now stores half code (0=green,1=low,2=high)
+  confidence      Float
+  source          String
+  score           Int?
+  scoreDelta      Int?
+  predictedColor  String?  // "low" | "high" (HIGH/LOW edition)
+  actualColor     String?  // "low" | "high" | "green"
+  betAction       String?  // "BET" | "WAIT" | "SKIP"
+  createdAt       DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([uniqueId])
+  @@index([isWin])
+  @@unique([sessionId, uniqueId])
+}
+
+/// Phase 1: Prediction Audit Log — permanently stores every prediction with full detail
+model PredictionAudit {
+  id              String   @id @default(cuid())
+  spinId          Int      // sequential spin number (totalSpins at time of prediction)
+  sessionId       String
+  createdAt       DateTime @default(now())
+
+  // Roulette Engine
+  roulettePrediction  String?  // "LOW" | "HIGH"
+  rouletteConfidence  Float?
+  rouletteWeight      Float?
+
+  // XGBoost Engine
+  xgboostPrediction   String?
+  xgboostProbability  Float?   // raw LOW probability
+  xgboostConfidence   Float?
+  xgboostWeight       Float?
+
+  // Pattern Engine
+  patternPrediction   String?
+  patternConfidence   Float?
+  patternWeight       String?  // stored as string for precision
+  patternMatched      String?  // matched pattern name
+
+  // Meta Learner
+  metaLearnerDecision String?  // best engine id
+  contextKey          String?  // quantized context
+
+  // AI Combined
+  combinedLowScore    Float?
+  combinedHighScore   Float?
+  combinedConfidence  Float?
+  combinedPrediction  String?  // "LOW" | "HIGH"
+
+  // Confidence Gate
+  gateDecision        String?  // "BET" | "BET_MEDIUM" | "WAIT" | "SKIP"
+
+  // Survivor X
+  sxDecision          String?  // "BET WIN" | "BET MISS" | "WAIT" | "SKIP"
+
+  // Final
+  finalPrediction     String?  // "LOW" | "HIGH"
+  finalConfidence     Float?
+
+  // Result
+  actualColor         String?  // "LOW" | "HIGH" | "GREEN"
+  actualNumber        Int?
+  isWin               Boolean?
+  resultReason        String?  // human-readable reason for WIN/MISS
+
+  // Explainability
+  explanation         String?  // full explanation string
+
+  @@index([createdAt])
+  @@index([sessionId])
+  @@index([isWin])
+  @@index([spinId])
+}

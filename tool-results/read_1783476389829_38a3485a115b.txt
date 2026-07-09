@@ -1,0 +1,2002 @@
+     1→'use client';
+     2→
+     3→import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
+     4→import { motion, AnimatePresence } from 'framer-motion';
+     5→import {
+     6→  Card, CardContent, CardHeader, CardTitle, CardDescription,
+     7→} from '@/components/ui/card';
+     8→import { Button } from '@/components/ui/button';
+     9→import { Badge } from '@/components/ui/badge';
+    10→import { Progress } from '@/components/ui/progress';
+    11→import { Slider } from '@/components/ui/slider';
+    12→import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+    13→import { Textarea } from '@/components/ui/textarea';
+    14→import { Separator } from '@/components/ui/separator';
+    15→import { ScrollArea } from '@/components/ui/scroll-area';
+    16→import { Input } from '@/components/ui/input';
+    17→import { Label } from '@/components/ui/label';
+    18→import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+    19→import {
+    20→  Collapsible,
+    21→  CollapsibleContent,
+    22→  CollapsibleTrigger,
+    23→} from '@/components/ui/collapsible';
+    24→import {
+    25→  Tooltip, TooltipContent, TooltipProvider, TooltipTrigger,
+    26→} from '@/components/ui/tooltip';
+    27→import {
+    28→  Target, TrendingUp, TrendingDown, RotateCcw, Trash2, Zap,
+    29→  BarChart3, Activity, Brain, Shield, ChevronUp, ChevronDown,
+    30→  Upload, History, Sparkles, AlertCircle, CheckCircle2, XCircle,
+    31→  Minus, Gauge, Crown, Flame, Snowflake, Waves, Eye, Filter,
+    32→  Database, ShieldCheck, BookOpen, Lightbulb, Settings, Server,
+    33→  RefreshCw, Link2, Wifi, WifiOff, Timer, Trophy,
+    34→  Copy, Lock, ExternalLink, Cloud, CloudOff, KeyRound, Clipboard,
+    35→  Disc3, Ban, Clock, Layers, Repeat, AlertTriangle, FlaskConical, Scale, Cpu, X,
+    36→} from 'lucide-react';
+    37→import {
+    38→  Color, SpinColor, Prediction, SystemPrediction, PatternType,
+    39→  getColor, getBettableColor, isLow, isHigh, LOW_NUMBERS, HIGH_NUMBERS, colorLabel, opposite,
+    40→} from '@/lib/roulette/types';
+    41→// ===== x4 Survivor X integration (63-model self-learning ensemble) =====
+    42→import {
+    43→  runEnsemble, updateLearning, captureVotes, loadModels, saveModels, resetLearning, createModels,
+    44→  TOTAL_MODELS, MODEL_CATEGORIES,
+    45→} from '@/lib/ai-ensemble';
+    46→import type { AIModel, EnsembleResult, ModelOutput } from '@/lib/ai-ensemble';
+    47→import { analyze as survivorAnalyze } from '@/lib/roulette-analysis';
+    48→import type { AnalysisResult as SurvivorAnalysisResult } from '@/lib/roulette-analysis';
+    49→
+    50→// =============================================================================
+    51→// Safe JSON helper — never crashes on HTML error pages
+    52→// =============================================================================
+    53→// When the API returns a 500, Next.js renders an HTML error page (<!DOCTYPE...>).
+    54→// Calling res.json() on that throws "Unexpected token '<'". This helper checks
+    55→// res.ok first and returns a structured error object instead of crashing.
+    56→async function safeJson<T = Record<string, unknown>>(res: Response): Promise<T> {
+    57→  if (!res.ok) {
+    58→    // API returned an error (possibly HTML) — return a clean error object
+    59→    return { error: `Server returned ${res.status}`, success: false } as unknown as T;
+    60→  }
+    61→  // Response is OK — parse JSON safely
+    62→  try {
+    63→    return await res.json() as T;
+    64→  } catch {
+    65→    return { error: 'Invalid JSON response', success: false } as unknown as T;
+    66→  }
+    67→}
+    68→
+    69→// =============================================================================
+    70→// Types
+    71→// =============================================================================
+    72→
+    73→interface PreviousResult {
+    74→  system1: boolean;
+    75→  system2: boolean;
+    76→  system3: boolean;
+    77→  combined: boolean;
+    78→  previousNumber: number;
+    79→  previousColor?: SpinColor;
+    80→}
+    81→
+    82→interface SystemStats {
+    83→  total: number;
+    84→  correct: number;
+    85→  streak: number;
+    86→  bestStreak: number;
+    87→}
+    88→
+    89→interface ApiStats {
+    90→  system1: SystemStats;
+    91→  system2: SystemStats;
+    92→  system3: SystemStats;
+    93→  combined: SystemStats;
+    94→}
+    95→
+    96→interface SpinData {
+    97→  number: number;
+    98→  color: SpinColor;
+    99→  timestamp: number;
+   100→}
+   101→
+   102→interface ApiHistoryEntry {
+   103→  uniqueId: number;
+   104→  result: string;
+   105→  triggerNumber: number;
+   106→  totalNumber: number;
+   107→  isWin: boolean;
+   108→  explanation: string;
+   109→  system1Result: string;
+   110→  system2Result: string;
+   111→  system3Result: string;
+   112→  combinedResult: string;
+   113→  patternType: PatternType;
+   114→  /** Per-system WIN/MISS from backend */
+   115→  system1Win?: boolean;
+   116→  system2Win?: boolean;
+   117→  system3Win?: boolean;
+   118→  combinedWin?: boolean;
+   119→  /** HIGH/LOW edition fields */
+   120→  predictedColor?: Color;
+   121→  actualColor?: SpinColor;
+   122→  betAction?: 'BET' | 'WAIT' | 'SKIP';
+   123→  /** Source of the combined prediction */
+   124→  combinedSource?: string;
+   125→  /** Running score after this spin (+1 for WIN, -1 for MISS) */
+   126→  score?: number;
+   127→  /** Score delta for this spin (+1 or -1) */
+   128→  scoreDelta?: number;
+   129→}
+   130→
+   131→/** Session metadata returned by listSessions API */
+   132→interface SessionInfo {
+   133→  sessionId: string;
+   134→  createdAt: string;
+   135→  lastActive: string;
+   136→  spinCount: number;
+   137→  winCount: number;
+   138→  lossCount: number;
+   139→  firstNumber: number | null;
+   140→  lastNumber: number | null;
+   141→}
+   142→
+   143→/** A saved date range that can be re-used for delete operations. */
+   144→interface SavedRange {
+   145→  id: string;
+   146→  label: string;
+   147→  startDate: string;
+   148→  endDate: string; // 'now' = current time at delete
+   149→  createdAt: string;
+   150→}
+   151→
+   152→/** A delete secret + its full API URL. */
+   153→interface DeleteSecretWithUrl {
+   154→  secret: string;
+   155→  rangeId: string | null;
+   156→  label: string;
+   157→  createdAt: string;
+   158→  expiresAt: string | null;
+   159→  uses: number;
+   160→  lastUsedAt: string | null;
+   161→  apiUrl: string;
+   162→}
+   163→
+   164→interface MetaInfo {
+   165→  dominantSource: string;
+   166→  agreementLevel: number;
+   167→  entropyScore: number;
+   168→  signalQuality: number;
+   169→  bayesianConfidence: number;
+   170→  anomalyDetected: boolean;
+   171→  metaSelectedSystem: string;
+   172→  fusionWeights: Record<string, number>;
+   173→}
+   174→
+   175→interface LearningInsights {
+   176→  totalPatterns: number;
+   177→  totalMissPatterns: number;
+   178→  preventionRules: { condition: string; action: string; confidence: number; source: string }[];
+   179→  confidenceAdjustment: number;
+   180→  dozenBlacklist: number[];
+   181→  dozenBoost: number[];
+   182→}
+   183→
+   184→interface PersistentStats {
+   185→  totalSpins: number;
+   186→  totalPredictions: number;
+   187→  totalWins: number;
+   188→  totalMisses: number;
+   189→  globalWinRate: number;
+   190→  totalPatternsLearned: number;
+   191→  totalMissPatterns: number;
+   192→  bestSystem: string;
+   193→  recentWinRate: number;
+   194→}
+   195→
+   196→// AI System entry from the registry (mirrors src/lib/roulette/ai-systems-registry.ts)
+   197→interface AISystemEntry {
+   198→  id: string;
+   199→  name: string;
+   200→  description: string;
+   201→  category: string;
+   202→  active: boolean;
+   203→  learnFromOutcome: boolean;
+   204→  complexity: 'Core' | 'Advanced' | 'Expert' | 'Research';
+   205→}
+   206→
+   207→
+   208→// =============================================================================
+   209→
+   210→function NumberButton({ num, onClick, disabled }: {
+   211→  num: number; onClick: (n: number) => void; disabled?: boolean;
+   212→}) {
+   213→  const isZero = num === 0;
+   214→  const isLowNum = isLow(num);
+   215→  const bgClass = isZero
+   216→    ? 'bg-zinc-700 hover:bg-zinc-800'
+   217→    : isLowNum
+   218→    ? 'bg-emerald-600 hover:bg-emerald-700'
+   219→    : 'bg-amber-500 hover:bg-amber-600';
+   220→
+   221→  return (
+   222→    <motion.button
+   223→      whileHover={{ scale: 1.1 }}
+   224→      whileTap={{ scale: 0.9 }}
+   225→      disabled={disabled}
+   226→      onClick={() => onClick(num)}
+   227→      className={`${bgClass} text-white font-bold rounded-lg w-9 h-9 sm:w-10 sm:h-10 text-xs sm:text-sm flex items-center justify-center transition-colors disabled:opacity-50 shadow-md`}
+   228→    >
+   229→      {num}
+   230→    </motion.button>
+   231→  );
+   232→}
+   233→
+   234→// =============================================================================
+   235→// Helper: Dozen Badge
+   236→// =============================================================================
+   237→
+   238→function ColorBadge({ color, size = 'sm' }: { color: SpinColor; size?: 'sm' | 'lg' }) {
+   239→  const colors: Record<string, string> = {
+   240→    low: 'bg-emerald-600 text-white',
+   241→    high: 'bg-amber-500 text-white',
+   242→    green: 'bg-zinc-700 text-white',
+   243→  };
+   244→  const labels: Record<string, string> = { low: 'L', high: 'H', green: '0' };
+   245→  const sizeClass = size === 'lg' ? 'px-3 py-1 text-sm' : 'px-2 py-0.5 text-xs';
+   246→  return (
+   247→    <span className={`inline-flex items-center justify-center rounded font-bold ${sizeClass} ${colors[color] || 'bg-gray-300'}`}>
+   248→      {labels[color]}
+   249→    </span>
+   250→  );
+   251→}
+   252→
+   253→// =============================================================================
+   254→// Helper: Stat Card
+   255→// =============================================================================
+   256→
+   257→function StatCard({ label, value, icon: Icon, color }: {
+   258→  label: string; value: string | number; icon: React.ElementType; color: string;
+   259→}) {
+   260→  return (
+   261→    <Card className="p-3 shadow-sm">
+   262→      <div className="flex items-center justify-between">
+   263→        <div className="space-y-0.5">
+   264→          <p className="text-[10px] sm:text-xs text-muted-foreground">{label}</p>
+   265→          <p className={`text-lg sm:text-2xl font-bold ${color}`}>{value}</p>
+   266→        </div>
+   267→        <Icon className={`w-4 h-4 sm:w-5 sm:h-5 ${color}`} />
+   268→      </div>
+   269→    </Card>
+   270→  );
+   271→}
+   272→
+   273→// =============================================================================
+   274→// Helper: AI System Card
+   275→// =============================================================================
+   276→
+   277→function AISystemCard({ icon: Icon, title, metric, status, statusColor }: {
+   278→  icon: React.ElementType; title: string; metric: string;
+   279→  status: string; statusColor: string;
+   280→}) {
+   281→  return (
+   282→    <Card className="p-3 shadow-sm">
+   283→      <div className="flex items-start gap-2">
+   284→        <Icon className="w-4 h-4 mt-0.5 text-muted-foreground shrink-0" />
+   285→        <div className="min-w-0 flex-1">
+   286→          <p className="text-xs font-semibold truncate">{title}</p>
+   287→          <p className="text-[10px] text-muted-foreground mt-0.5">{metric}</p>
+   288→          <Badge className={`text-[10px] mt-1 ${statusColor}`}>{status}</Badge>
+   289→        </div>
+   290→      </div>
+   291→    </Card>
+   292→  );
+   293→}
+   294→
+   295→// =============================================================================
+   296→// Main Page
+   297→// =============================================================================
+   298→
+   299→export default function RoulettePage() {
+   300→  // ---- State ----
+   301→  const [spins, setSpins] = useState<SpinData[]>([]);
+   302→  const [history, setHistory] = useState<ApiHistoryEntry[]>([]);
+   303→  const [prediction, setPrediction] = useState<SystemPrediction | null>(null);
+   304→  const [previousResult, setPreviousResult] = useState<PreviousResult | null>(null);
+   305→  const [stats, setStats] = useState<ApiStats>({
+   306→    system1: { total: 0, correct: 0, streak: 0, bestStreak: 0 },
+   307→    system2: { total: 0, correct: 0, streak: 0, bestStreak: 0 },
+   308→    system3: { total: 0, correct: 0, streak: 0, bestStreak: 0 },
+   309→    combined: { total: 0, correct: 0, streak: 0, bestStreak: 0 },
+   310→  });
+   311→  const [totalSpins, setTotalSpins] = useState(0);
+   312→  const [winRate, setWinRate] = useState(0);
+   313→  const [score, setScore] = useState(0);
+   314→  const [colorDistribution, setColorDistribution] = useState<Record<string, number>>({ low: 0, high: 0, green: 0 });
+   315→  const [recentWinRate, setRecentWinRate] = useState(0);
+   316→  const [metaInfo, setMetaInfo] = useState<MetaInfo | null>(null);
+   317→  /** BET / WAIT / SKIP action for the current prediction (confidence gate) */
+   318→  const [betAction, setBetAction] = useState<'BET' | 'WAIT' | 'SKIP'>('WAIT');
+   319→  const [loading, setLoading] = useState(false);
+   320→  const [bulkInput, setBulkInput] = useState('');
+   321→  const [resultFlash, setResultFlash] = useState<'win' | 'loss' | null>(null);
+   322→  const [lastAddedNumber, setLastAddedNumber] = useState<number | null>(null);
+   323→  const [entropyScore, setEntropyScore] = useState(1.585);
+   324→  const [signalQuality, setSignalQuality] = useState(0.5);
+   325→  const [anomalyDetected, setAnomalyDetected] = useState(false);
+   326→  const [oscillationDetected, setOscillationDetected] = useState(false);
+   327→  const [chiSquareSignificant, setChiSquareSignificant] = useState(false);
+   328→  const [bayesianEvidence, setBayesianEvidence] = useState(0);
+   329→  const [metaBestSystem, setMetaBestSystem] = useState('combined');
+   330→  // Stable session ID — persists in localStorage so page reloads reuse the same session
+   331→  const [sessionId] = useState(() => {
+   332→    if (typeof window !== 'undefined') {
+   333→      const stored = localStorage.getItem('roulette-session-id');
+   334→      if (stored) return stored;
+   335→      const newId = `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+   336→      localStorage.setItem('roulette-session-id', newId);
+   337→      return newId;
+   338→    }
+   339→    return `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+   340→  });
+   341→  const [learningInsights, setLearningInsights] = useState<LearningInsights | null>(null);
+   342→  const [persistentStats, setPersistentStats] = useState<PersistentStats | null>(null);
+   343→  const [historicalSpinsLoaded, setHistoricalSpinsLoaded] = useState(0);
+   344→  const [loadHistoryResult, setLoadHistoryResult] = useState<{ success: boolean; spinsLoaded?: number; error?: string } | null>(null);
+   345→  const [loadingHistory, setLoadingHistory] = useState(false);
+   346→  const [setupDbResult, setSetupDbResult] = useState<{ success: boolean; message?: string; error?: string; missingTables?: string[]; hint?: string } | null>(null);
+   347→  const [loadingSetupDb, setLoadingSetupDb] = useState(false);
+   348→
+   349→  // ---- Supabase Setup Status ----
+   350→  // (Supabase setup panel + xgboost-service references removed — XGBoost now runs in-process as TypeScript)
+   351→
+   352→  // Data Management — date-range delete
+   353→  const [deleteStartDate, setDeleteStartDate] = useState('');
+   354→  const [deleteEndDate, setDeleteEndDate] = useState('');
+   355→  const [deletingData, setDeletingData] = useState(false);
+   356→  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+   357→  const [deleteResult, setDeleteResult] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+   358→
+   359→  // ===== SAVED RANGES + DELETE SECRETS =====
+   360→  const [savedRanges, setSavedRanges] = useState<SavedRange[]>([]);
+   361→  const [deleteSecrets, setDeleteSecrets] = useState<DeleteSecretWithUrl[]>([]);
+   362→  const [newRangeLabel, setNewRangeLabel] = useState('');
+   363→  const [newRangeStart, setNewRangeStart] = useState('');
+   364→  const [newRangeEnd, setNewRangeEnd] = useState('now'); // 'now' = current time at delete
+   365→  const [secretLabel, setSecretLabel] = useState('');
+   366→  const [secretRangeId, setSecretRangeId] = useState<string>(''); // '' = unlimited (delete ALL)
+   367→  const [secretExpiry, setSecretExpiry] = useState(''); // '' = never expires
+   368→  const [rangeDeleteMsg, setRangeDeleteMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+   369→
+   370→  // Load saved ranges + secrets on demand
+   371→  const refreshSavedRanges = useCallback(async () => {
+   372→    try {
+   373→      const res = await fetch('/api/roulette', {
+   374→        method: 'POST', headers: { 'Content-Type': 'application/json' },
+   375→        body: JSON.stringify({ action: 'listSavedRanges' }),
+   376→      });
+   377→      const data = await safeJson<{ success?: boolean; ranges?: SavedRange[] }>(res);
+   378→      if (data.success && data.ranges) setSavedRanges(data.ranges);
+   379→    } catch { /* ignore */ }
+   380→  }, []);
+   381→
+   382→  const refreshDeleteSecrets = useCallback(async () => {
+   383→    try {
+   384→      const res = await fetch('/api/roulette', {
+   385→        method: 'POST', headers: { 'Content-Type': 'application/json' },
+   386→        body: JSON.stringify({ action: 'listDeleteSecrets' }),
+   387→      });
+   388→      const data = await safeJson<{ success?: boolean; secrets?: DeleteSecretWithUrl[] }>(res);
+   389→      if (data.success && data.secrets) {
+   390→        // Build the API URL client-side using the CURRENT site origin so the
+   391→        // displayed URL always matches the actual deployed site (not localhost).
+   392→        const origin = typeof window !== 'undefined' ? window.location.origin : '';
+   393→        const withUrls = data.secrets.map((s) => ({
+   394→          ...s,
+   395→          apiUrl: `${origin}/api/range-delete?secret=${s.secret}`,
+   396→        }));
+   397→        setDeleteSecrets(withUrls);
+   398→      }
+   399→    } catch { /* ignore */ }
+   400→  }, []);
+   401→
+   402→  // Save a new date range
+   403→  const handleSaveRange = useCallback(async () => {
+   404→    if (!newRangeStart) {
+   405→      setRangeDeleteMsg({ type: 'error', text: 'শুরুর তারিখ দিন' });
+   406→      return;
+   407→    }
+   408→    try {
+   409→      const res = await fetch('/api/roulette', {
+   410→        method: 'POST', headers: { 'Content-Type': 'application/json' },
+   411→        body: JSON.stringify({ action: 'saveDateRange', label: newRangeLabel || `Range ${newRangeStart}`, startDate: newRangeStart, endDate: newRangeEnd || 'now' }),
+   412→      });
+   413→      const data = await safeJson<{ success?: boolean }>(res);
+   414→      if (data.success) {
+   415→        setRangeDeleteMsg({ type: 'success', text: 'তারিখ সেভ হয়েছে — এখন যেকোনো সময় Delete বোতামে ক্লিক করলেই এই range এর data মুছবে' });
+   416→        setNewRangeLabel(''); setNewRangeStart(''); setNewRangeEnd('now');
+   417→        await refreshSavedRanges();
+   418→      }
+   419→    } catch (err) {
+   420→      setRangeDeleteMsg({ type: 'error', text: 'Save error: ' + String(err) });
+   421→    }
+   422→  }, [newRangeLabel, newRangeStart, newRangeEnd, refreshSavedRanges]);
+   423→
+   424→  // Delete using a saved range (the persistent delete button)
+   425→  const handleDeleteBySavedRange = useCallback(async (rangeId: string) => {
+   426→    setDeletingData(true);
+   427→    try {
+   428→      const res = await fetch('/api/roulette', {
+   429→        method: 'POST', headers: { 'Content-Type': 'application/json' },
+   430→        body: JSON.stringify({ action: 'deleteBySavedRange', rangeId }),
+   431→      });
+   432→      const data = await safeJson<{ success?: boolean; spinsDeleted?: number; predictionsDeleted?: number; predictionHistoryDeleted?: number }>(res);
+   433→      if (data.success) {
+   434→        setRangeDeleteMsg({ type: 'success', text: `✓ মুছে ফেলা হয়েছে — ${data.spinsDeleted || 0} spin, ${data.predictionsDeleted || 0} prediction, ${data.predictionHistoryDeleted || 0} history` });
+   435→      } else {
+   436→        setRangeDeleteMsg({ type: 'error', text: 'মুছতে সমস্যা হয়েছে' });
+   437→      }
+   438→    } catch (err) {
+   439→      setRangeDeleteMsg({ type: 'error', text: 'Delete error: ' + String(err) });
+   440→    } finally {
+   441→      setDeletingData(false);
+   442→    }
+   443→  }, []);
+   444→
+   445→  // Delete a saved range entry
+   446→  const handleDeleteSavedRange = useCallback(async (rangeId: string) => {
+   447→    try {
+   448→      await fetch('/api/roulette', {
+   449→        method: 'POST', headers: { 'Content-Type': 'application/json' },
+   450→        body: JSON.stringify({ action: 'deleteSavedRange', rangeId }),
+   451→      });
+   452→      await refreshSavedRanges();
+   453→    } catch { /* ignore */ }
+   454→  }, [refreshSavedRanges]);
+   455→
+   456→  // Generate a new delete secret
+   457→  const handleGenerateSecret = useCallback(async () => {
+   458→    try {
+   459→      const res = await fetch('/api/roulette', {
+   460→        method: 'POST', headers: { 'Content-Type': 'application/json' },
+   461→        body: JSON.stringify({
+   462→          action: 'generateDeleteSecret',
+   463→          label: secretLabel || 'Delete Secret',
+   464→          rangeId: secretRangeId || null, // null = unlimited (delete ALL)
+   465→          expiresAt: secretExpiry ? new Date(secretExpiry + 'T23:59:59').toISOString() : null,
+   466→        }),
+   467→      });
+   468→      const data = await safeJson<{ success?: boolean; secret?: { secret: string } }>(res);
+   469→      if (data.success) {
+   470→        // Build the full API URL client-side using current site origin
+   471→        const origin = typeof window !== 'undefined' ? window.location.origin : '';
+   472→        const apiUrl = data.secret ? `${origin}/api/range-delete?secret=${data.secret.secret}` : '';
+   473→        setRangeDeleteMsg({ type: 'success', text: `নতুন secret তৈরি হয়েছে! API URL: ${apiUrl}` });
+   474→        setSecretLabel(''); setSecretRangeId(''); setSecretExpiry('');
+   475→        await refreshDeleteSecrets();
+   476→      }
+   477→    } catch (err) {
+   478→      setRangeDeleteMsg({ type: 'error', text: 'Secret generate error: ' + String(err) });
+   479→    }
+   480→  }, [secretLabel, secretRangeId, secretExpiry, refreshDeleteSecrets]);
+   481→
+   482→  // Delete a secret
+   483→  const handleDeleteSecret = useCallback(async (secret: string) => {
+   484→    try {
+   485→      await fetch('/api/roulette', {
+   486→        method: 'POST', headers: { 'Content-Type': 'application/json' },
+   487→        body: JSON.stringify({ action: 'deleteDeleteSecret', secret }),
+   488→      });
+   489→      await refreshDeleteSecrets();
+   490→    } catch { /* ignore */ }
+   491→  }, [refreshDeleteSecrets]);
+   492→
+   493→  // AI Systems registry (100+ systems)
+   494→  const [aiSystems, setAiSystems] = useState<AISystemEntry[] | null>(null);
+   495→  const [aiSystemsLoading, setAiSystemsLoading] = useState(false);
+   496→
+   497→  // Auto-train & recovery status
+   498→  const [autoTrainStatus, setAutoTrainStatus] = useState<{
+   499→    lastPredictionVerified: boolean;
+   500→    winsThisVerification: number;
+   501→    missesThisVerification: number;
+   502→    patternMemorySaved: boolean;
+   503→    totalSpinsInEngine: number;
+   504→    xgboostAutoTrained: boolean;
+   505→    consecutiveMisses: number;
+   506→    recoveryMode: boolean;
+   507→  } | null>(null);
+   508→
+   509→  // Database health status
+   510→  const [dbHealth, setDbHealth] = useState<{
+   511→    dbFileExists: boolean;
+   512→    dbFileSize: number;
+   513→    totalSpinsInDB: number;
+   514→    totalPredictions: number;
+   515→    totalPatterns: number;
+   516→    totalMissPatterns: number;
+   517→    status: string;
+   518→  } | null>(null);
+   519→
+   520→  // XGBoost Settings State
+   521→  const [xgboostServerUrl, setXgboostServerUrl] = useState('');
+   522→  const [xgboostEnabled, setXgboostEnabled] = useState(false);
+   523→  const [xgboostStatus, setXgboostStatus] = useState<Record<string, unknown> | null>(null);
+   524→  const [xgboostTraining, setXgboostTraining] = useState(false);
+   525→  const [xgboostTrainResult, setXgboostTrainResult] = useState<{ success: boolean; accuracy?: number; error?: string; trainingSpins?: number } | null>(null);
+   526→  const [testingConnection, setTestingConnection] = useState(false);
+   527→  const [trainingSpinCount, setTrainingSpinCount] = useState<number>(0); // 0 = ALL spins
+   528→
+   529→  // Auto Play State
+   530→  const [isAutoPlaying, setIsAutoPlaying] = useState(false);
+   531→  const [autoPlayDelay, setAutoPlayDelay] = useState(1); // seconds
+   532→  const [customDelayInput, setCustomDelayInput] = useState(''); // custom delay input
+   533→  const [isBulkAutoPlaying, setIsBulkAutoPlaying] = useState(false); // bulk input sequential play
+   534→  const [bulkAutoPlayQueue, setBulkAutoPlayQueue] = useState<number[]>([]); // queue of numbers to add
+   535→  const [bulkAutoPlayProgress, setBulkAutoPlayProgress] = useState({ current: 0, total: 0 }); // progress tracking
+   536→  const [bulkDelay, setBulkDelay] = useState(1); // separate delay for bulk sequential
+   537→  const [bulkCustomDelayInput, setBulkCustomDelayInput] = useState(''); // custom delay input for bulk
+   538→  const [isBulkRunning, setIsBulkRunning] = useState(false); // Run/Off toggle for bulk sequential
+   539→
+   540→  // AdaptiveLearner & Simulation State
+   541→  const [simulationRunning, setSimulationRunning] = useState(false);
+   542→  const [simulationResult, setSimulationResult] = useState<{
+   543→    learningOn: Record<string, unknown>;
+   544→    learningOff: Record<string, unknown>;
+   545→  } | null>(null);
+   546→  const [adaptiveMetrics, setAdaptiveMetrics] = useState<Record<string, unknown> | null>(null);
+   547→
+   548→  // Feature Tracking State (for AI Features Dashboard)
+   549→  const [featureTracking, setFeatureTracking] = useState({
+   550→    autoTrainCount: 0,
+   551→    learningCount: 0,
+   552→    missLearningCount: 0,
+   553→    missAvoidCount: 0,
+   554→    confidenceCalibrations: 0,
+   555→    decayMemoryCount: 0,
+   556→    anomalyDetections: 0,
+   557→  });
+   558→
+   559→  // ===== x4 Survivor X — 63-model self-learning ensemble =====
+   560→  // Auto-fed from dozenv38's prediction history (WIN/MISS outcomes). The user's
+   561→  // real spins drive this ensemble automatically — no manual entry needed.
+   562→  const [sxModels, setSxModels] = useState<AIModel[]>(() => loadModels());
+   563→  const [sxShowModels, setSxShowModels] = useState(false);
+   564→  const [sxShowClassical, setSxShowClassical] = useState(false);
+   565→  // Track the previous length + votes so the ensemble learns one entry at a time
+   566→  const sxPrevVotesRef = useRef<Map<string, ModelOutput>>(new Map());
+   567→  const sxPrevLenRef = useRef<number>(0);
+   568→
+   569→  // Derive the WIN/MISS bit sequence from dozenv38's prediction history.
+   570→  // history entries are chronological (oldest → newest). isWin=true → WIN(1), else MISS(0).
+   571→  const sxBits = useMemo<number[]>(() => {
+   572→    return history
+   573→      .filter(e => e.result === 'WIN' || e.result === 'MISS')
+   574→      .map(e => e.isWin ? 1 : 0);
+   575→  }, [history]);
+   576→
+   577→  // Derive display entries — each auto-fed spin (number + WIN/MISS) so the user
+   578→  // can SEE exactly which clicks flowed from dozenv38 into the Survivor X ensemble.
+   579→  // totalNumber = the number that actually came up (verified the prediction).
+   580→  // triggerNumber = the spin that triggered the prediction being verified.
+   581→  const sxEntries = useMemo(() => {
+   582→    return history
+   583→      .filter(e => e.result === 'WIN' || e.result === 'MISS')
+   584→      .map(e => ({
+   585→        outcome: e.isWin ? 'WIN' as const : 'MISS' as const,
+   586→        number: e.triggerNumber ?? e.totalNumber ?? -1,
+   587→        triggerNumber: e.triggerNumber ?? -1,
+   588→        uniqueId: e.uniqueId,
+   589→      }));
+   590→  }, [history]);
+   591→
+   592→  // Run the 83-model ensemble on the auto-fed sequence
+   593→  // NOTE: threshold lowered to 0 so SX ALWAYS produces a decision (BET WIN/BET MISS/WAIT/SKIP)
+   594→  // from the very first spin. The always-on models have fallbacks for short/empty bit arrays.
+   595→  const sxEnsemble: EnsembleResult | null = useMemo(() => {
+   596→    return runEnsemble(sxBits, sxModels);
+   597→  }, [sxBits, sxModels]);
+   598→
+   599→  // ===== INVERT toggle + AUTO-DECISION =====
+   600→  // When ON, the ensemble's prediction is FLIPPED: BET MISS → BET WIN, BET WIN → BET MISS.
+   601→  //
+   602→  // AUTO-DECISION MODE (user request):
+   603→  //   After 6 spins, the system AUTOMATICALLY picks whichever mode is hitting more:
+   604→  //     - if normal mode has higher hit rate → sxInvert = false
+   605→  //     - if inverted mode has higher hit rate → sxInvert = true
+   606→  //   The decision is re-evaluated every spin using a rolling window (last 15 outcomes).
+   607→  //   The user can still manually toggle; manual toggle pauses auto-mode for that cycle.
+   608→  //
+   609→  // SSR-SAFE: these states use FIXED defaults during SSR + initial hydration
+   610→  // (avoids hydration mismatch — server can't read localStorage), then a mount
+   611→  // effect syncs the real values from localStorage AFTER hydration completes.
+   612→  const AUTO_INVERT_ENABLED_KEY = 'roulette-auto-invert-enabled';
+   613→  const SX_INVERT_KEY = 'roulette-sx-invert';
+   614→  const MODE_LOCKED_KEY = 'roulette-mode-locked';
+   615→  const MODE_LOCKED_AT_KEY = 'roulette-mode-locked-at';
+   616→  const DECISION_THRESHOLD_KEY = 'roulette-decision-threshold';
+   617→  const [autoInvertEnabled, setAutoInvertEnabled] = useState<boolean>(true);
+   618→  const [sxInvert, setSxInvert] = useState<boolean>(false);
+   619→  // ===== MODE LOCK (one-time decision when % threshold met, then LOCKED) =====
+   620→  const [modeLocked, setModeLocked] = useState<boolean>(false);
+   621→  const [modeLockedAtBits, setModeLockedAtBits] = useState<number>(0);
+   622→  // ===== CUSTOM DECISION THRESHOLD (user-set %, default 65%) =====
+   623→  // The minimum hit rate (in a rolling 15-spin window) required to LOCK a mode.
+   624→  // User can set 50-95%. Recommended range: 60-80%.
+   625→  const [decisionThreshold, setDecisionThreshold] = useState<number>(65);
+   626→  const [invertMounted, setInvertMounted] = useState<boolean>(false);
+   627→  // After mount: read persisted values from localStorage (client-only).
+   628→  useEffect(() => {
+   629→    try {
+   630→      const storedAuto = localStorage.getItem(AUTO_INVERT_ENABLED_KEY);
+   631→      if (storedAuto !== null) setAutoInvertEnabled(storedAuto === 'true');
+   632→      const storedInvert = localStorage.getItem(SX_INVERT_KEY);
+   633→      if (storedInvert !== null) setSxInvert(storedInvert === 'true');
+   634→      const storedLocked = localStorage.getItem(MODE_LOCKED_KEY);
+   635→      if (storedLocked !== null) setModeLocked(storedLocked === 'true');
+   636→      const storedLockedAt = localStorage.getItem(MODE_LOCKED_AT_KEY);
+   637→      if (storedLockedAt !== null) setModeLockedAtBits(parseInt(storedLockedAt, 10) || 0);
+   638→      const storedThreshold = localStorage.getItem(DECISION_THRESHOLD_KEY);
+   639→      if (storedThreshold !== null) {
+   640→        const v = parseInt(storedThreshold, 10);
+   641→        if (!isNaN(v) && v >= 50 && v <= 95) setDecisionThreshold(v);
+   642→      }
+   643→    } catch { /* localStorage may be unavailable */ }
+   644→    setInvertMounted(true);
+   645→  }, []);
+   646→  // Persist all states whenever they change (but only after initial mount).
+   647→  useEffect(() => {
+   648→    if (!invertMounted) return;
+   649→    try {
+   650→      localStorage.setItem(SX_INVERT_KEY, sxInvert ? 'true' : 'false');
+   651→      localStorage.setItem(AUTO_INVERT_ENABLED_KEY, autoInvertEnabled ? 'true' : 'false');
+   652→      localStorage.setItem(MODE_LOCKED_KEY, modeLocked ? 'true' : 'false');
+   653→      localStorage.setItem(MODE_LOCKED_AT_KEY, String(modeLockedAtBits));
+   654→      localStorage.setItem(DECISION_THRESHOLD_KEY, String(decisionThreshold));
+   655→    } catch { /* non-critical */ }
+   656→  }, [sxInvert, autoInvertEnabled, modeLocked, modeLockedAtBits, decisionThreshold, invertMounted]);
+   657→
+   658→  // ===== AUTO-DECISION: compare normal vs inverted hit rates, pick the better one =====
+   659→  // Uses sxBits (1=WIN, 0=MISS chronologically) + the Survivor X ensemble's raw decision
+   660→  // history to simulate "what would have hit if we'd been in normal mode vs inverted mode".
+   661→  //
+   662→  // Logic per evaluated spin i (with raw SX decision d_i and actual outcome a_i):
+   663→  //   - Normal mode would hit if:  (d_i=BET WIN  AND a_i=1) OR (d_i=BET MISS AND a_i=0)
+   664→  //   - Inverted mode would hit if: (d_i=BET WIN  AND a_i=0) OR (d_i=BET MISS AND a_i=1)
+   665→  //   (WAIT/SKIP decisions don't count as bets — excluded from both tallies.)
+   666→  // We keep a rolling window of the last N=15 bettable spins and compare hit rates.
+   667→  const [autoInvertStats, setAutoInvertStats] = useState<{
+   668→    normalHits: number;
+   669→    normalBets: number;
+   670→    invertedHits: number;
+   671→    invertedBets: number;
+   672→    normalRate: number;
+   673→    invertedRate: number;
+   674→    normalStreak: number;
+   675→    invertedStreak: number;
+   676→    normalConsistency: number;
+   677→    invertedConsistency: number;
+   678→    normalProjected: number;
+   679→    invertedProjected: number;
+   680→    chosenMode: 'normal' | 'inverted' | 'tie';
+   681→    reason: string;
+   682→    winnerMargin: number;
+   683→  }>({
+   684→    normalHits: 0, normalBets: 0, invertedHits: 0, invertedBets: 0,
+   685→    normalRate: 0, invertedRate: 0,
+   686→    normalStreak: 0, invertedStreak: 0,
+   687→    normalConsistency: 0, invertedConsistency: 0,
+   688→    normalProjected: 0, invertedProjected: 0,
+   689→    chosenMode: 'normal', reason: 'Not enough data (need 15 spins)',
+   690→    winnerMargin: 0,
+   691→  });
+   692→  // ===== PER-ENTRY INVERT HISTORY =====
+   693→  // Records the invert state AT THE TIME each spin was evaluated. This lets the
+   694→  // history bar show exactly which entries were inverted vs non-inverted, and
+   695→  // makes the hit-point computation match what actually happened (instead of
+   696→  // re-applying the current global invert to all spins).
+   697→  const [sxInvertHistory, setSxInvertHistory] = useState<boolean[]>([]);
+   698→
+   699→  // ===== FINAL PREDICTION (AI Combined + Survivor X fusion) =====
+   700→  // Rule (per user):
+   701→  //   - SX says "BET WIN"  → Final = AI Combined color (same)
+   702→  //   - SX says "BET MISS" → Final = OPPOSITE of AI Combined color
+   703→  //   - SX says WAIT/SKIP  → Final = AI Combined color, but action = WAIT/SKIP
+   704→  // The SX "BET WIN/BET MISS" text is the DISPLAYED decision (after invert applied),
+   705→  // so the mode (inverted/normal) is automatically respected — we just follow the text.
+   706→  const [finalResult, setFinalResult] = useState<{
+   707→    isWin: boolean;
+   708→    actualColor: SpinColor;
+   709→    predictedColor: Color;
+   710→  } | null>(null);
+   711→  /** Running tally of final-prediction hits */
+   712→  const [finalStats, setFinalStats] = useState({ wins: 0, losses: 0, streak: 0, bestStreak: 0 });
+   713→  // ===== RECOVERY MODE (losing-streak protection) =====
+   714→  // Tracks consecutive misses in the LOCKED mode. After 3+ consecutive misses,
+   715→  // the system enters RECOVERY mode and suggests SKIP for the next bet to
+   716→  // protect the user from bad streaks. Resets to 0 on a win.
+   717→  const [recoveryMisses, setRecoveryMisses] = useState<number>(0);
+   718→  const recoveryMode = modeLocked && recoveryMisses >= 3;
+   719→  /** Ref holding the final-prediction color for the CURRENTLY DISPLAYED prediction.
+   720→   *  When the next spin's previousResult arrives, this ref still holds the P1
+   721→   *  final prediction (state hasn't updated yet), so we can compare. */
+   722→  const prevFinalPredictionRef = useRef<Color | null>(null);
+   723→  /** Prevent double-counting: track the uniqueId of the last spin we scored. */
+   724→  const lastScoredUniqueIdRef = useRef<number | null>(null);
+   725→  /** Records the Final Prediction color that was DISPLAYED for each spin (aligned
+   726→   *  with sxBits/sxEntries). null = no prediction was displayed yet (spin 1).
+   727→   *  Used by the Auto-Click History bar to compute accurate +/- hit points. */
+   728→  const [finalPredictionColorHistory, setFinalPredictionColorHistory] = useState<(Color | null)[]>([]);
+   729→
+   730→  const finalPrediction = useMemo<{
+   731→    color: Color;
+   732→    action: 'BET' | 'WAIT' | 'SKIP';
+   733→    source: string;
+   734→    sxDecision: string;
+   735→    aiColor: Color;
+   736→  } | null>(() => {
+   737→    if (!prediction) return null;
+   738→    // ===== 6-SPIN GATE — Final Prediction shows only after 6 spins =====
+   739→    // AI Combined Prediction + Survivor X show from spin 1 (they use `prediction`
+   740→    // and `sxEnsemble` directly). But the FUSED Final Prediction waits for 6 spins
+   741→    // so the pattern/Markov/Bayesian systems have enough data to be reliable.
+   742→    // Uses totalSpins (every spin counts) — not sxBits (which only counts evaluated spins).
+   743→    if (totalSpins < 6) return null;
+   744→    const aiColor = prediction.combined.color;
+   745→    if (!sxEnsemble) {
+   746→      return { color: aiColor, action: 'BET', source: 'AI Combined only', sxDecision: '—', aiColor };
+   747→    }
+   748→    const rawDecision = sxEnsemble.decision;
+   749→    // The DISPLAYED decision (after invert) — this is what the user sees as "BET WIN"/"BET MISS"
+   750→    const displayDecision = sxInvert
+   751→      ? (rawDecision === 'BET WIN' ? 'BET MISS' : rawDecision === 'BET MISS' ? 'BET WIN' : rawDecision)
+   752→      : rawDecision;
+   753→    if (displayDecision === 'BET WIN') {
+   754→      // SX says WIN → bet the AI's color directly
+   755→      return { color: aiColor, action: 'BET', source: 'AI + SX:BET WIN', sxDecision: displayDecision, aiColor };
+   756→    }
+   757→    if (displayDecision === 'BET MISS') {
+   758→      // SX says MISS → bet the OPPOSITE of the AI's color
+   759→      return {
+   760→        color: aiColor === 'low' ? 'high' : 'low',
+   761→        action: 'BET',
+   762→        source: 'AI↔ + SX:BET MISS',
+   763→        sxDecision: displayDecision,
+   764→        aiColor,
+   765→      };
+   766→    }
+   767→    // ===== POST-LOCK AGGRESSION BOOST (user request: more predictions should hit) =====
+   768→    // Once the mode is LOCKED, we have confidence in the chosen mode. So WAIT decisions
+   769→    // are upgraded to BET (the system bets more often → more opportunities for hits).
+   770→    // SKIP stays SKIP (no signal at all). This does NOT apply during Recovery Mode
+   771→    // (3+ consecutive misses → stay defensive).
+   772→    if (modeLocked && !recoveryMode && displayDecision === 'WAIT') {
+   773→      // WAIT → BET (aggression boost: lock means we trust the mode, so bet on WAIT signals too)
+   774→      return {
+   775→        color: aiColor,
+   776→        action: 'BET',
+   777→        source: `AI + SX:WAIT→BET (locked aggression)`,
+   778→        sxDecision: displayDecision,
+   779→        aiColor,
+   780→      };
+   781→    }
+   782→    // WAIT or SKIP — show AI color but mark action
+   783→    return {
+   784→      color: aiColor,
+   785→      action: displayDecision as 'WAIT' | 'SKIP',
+   786→      source: `AI only (SX ${displayDecision})`,
+   787→      sxDecision: displayDecision,
+   788→      aiColor,
+   789→    };
+   790→  }, [prediction, sxEnsemble, sxInvert, sxBits.length, totalSpins, modeLocked, recoveryMode]);
+   791→
+   792→  // Keep the ref in sync with the current finalPrediction (for next spin's evaluation)
+   793→  useEffect(() => {
+   794→    prevFinalPredictionRef.current = finalPrediction?.color ?? null;
+   795→  }, [finalPrediction]);
+   796→
+   797→  // ===== PUSH Final Prediction to server (so /api/final-prediction GET matches UI) =====
+   798→  // The client computes the REAL Final Prediction using the 83-model Survivor X ensemble.
+   799→  // The server can't compute this (SX is client-side only), so the client pushes its
+   800→  // result to the server via POST. This ensures GET /api/final-prediction returns the
+   801→  // EXACT same prediction the user sees in the UI.
+   802→  useEffect(() => {
+   803→    if (!finalPrediction) return;
+   804→    const record = {
+   805→      serialNumber: totalSpins,
+   806→      spinNumber: spins.length > 0 ? spins[spins.length - 1].number : 0,
+   807→      finalPrediction: finalPrediction.color === 'low' ? 'LOW' : 'HIGH',
+   808→      aiCombined: finalPrediction.aiColor === 'low' ? 'LOW' : 'HIGH',
+   809→      sxDecision: finalPrediction.sxDecision,
+   810→      source: finalPrediction.source,
+   811→      timestamp: new Date().toISOString(),
+   812→      wins: finalStats.wins,
+   813→      losses: finalStats.losses,
+   814→      streak: finalStats.streak,
+   815→      bestStreak: finalStats.bestStreak,
+   816→      lastResult: finalResult?.isWin ? 'WIN' : finalResult ? 'MISS' : null,
+   817→      sessionId,
+   818→    };
+   819→    fetch('/api/final-prediction', {
+   820→      method: 'POST',
+   821→      headers: { 'Content-Type': 'application/json' },
+   822→      body: JSON.stringify(record),
+   823→    }).catch(() => { /* non-critical */ });
+   824→  }, [finalPrediction, finalResult, finalStats, totalSpins, spins, sessionId]);
+   825→
+   826→  // LEARNING: when a new WIN/MISS outcome arrives from dozenv38's history,
+   827→  // evaluate the ensemble's previous prediction and update model weights.
+   828→  // NOTE: sxInvert + sxInvertHistory are declared ABOVE this effect so the
+   829→  // temporal-dead-zone error is avoided when the effect references them.
+   830→  //
+   831→  // Also records the RAW SX decision (before invert) + confidence for each evaluated
+   832→  // spin, so the AUTO-DECISION effect can do CONFIDENCE-WEIGHTED hit-rate analysis.
+   833→  const sxRawDecisionHistoryRef = useRef<{ decision: string; actual: 0 | 1; confidence: number }[]>([]);
+   834→  useEffect(() => {
+   835→    if (sxBits.length === 0) return;
+   836→    if (sxBits.length === sxPrevLenRef.current + 1) {
+   837→      const actual = sxBits[sxBits.length - 1] as 0 | 1;
+   838→      setSxModels(prev => updateLearning(prev, sxPrevVotesRef.current, actual));
+   839→      // Record the invert state at the time this entry was evaluated
+   840→      setSxInvertHistory(prev => [...prev, sxInvert]);
+   841→      // Record (rawDecision, actual, confidence) for AUTO-DECISION analysis.
+   842→      // confidence = SX ensemble's confidence at prediction time (0-100).
+   843→      sxRawDecisionHistoryRef.current.push({
+   844→        decision: sxCurrentRawDecisionRef.current,
+   845→        actual,
+   846→        confidence: sxCurrentRawConfidenceRef.current,
+   847→      });
+   848→      // Cap history to last 50 to avoid unbounded growth
+   849→      if (sxRawDecisionHistoryRef.current.length > 50) {
+   850→        sxRawDecisionHistoryRef.current = sxRawDecisionHistoryRef.current.slice(-50);
+   851→      }
+   852→    }
+   853→    sxPrevLenRef.current = sxBits.length;
+   854→    if (sxEnsemble) sxPrevVotesRef.current = captureVotes(sxEnsemble.votes);
+   855→  }, [sxBits, sxEnsemble, sxInvert]);
+   856→
+   857→  // Capture the RAW SX decision (before invert) for the CURRENT prediction, so that
+   858→  // when the outcome arrives next spin, we know what SX predicted. This pairs with
+   859→  // sxRawDecisionHistoryRef to build the (decision, actual) table for auto-decision.
+   860→  // Also captures the SX confidence (0-100) at prediction time for confidence-weighting.
+   861→  const sxCurrentRawDecisionRef = useRef<string>('WAIT');
+   862→  const sxCurrentRawConfidenceRef = useRef<number>(0);
+   863→  useEffect(() => {
+   864→    if (sxEnsemble) {
+   865→      sxCurrentRawDecisionRef.current = sxEnsemble.decision;
+   866→      sxCurrentRawConfidenceRef.current = sxEnsemble.confidence;
+   867→    }
+   868→  }, [sxEnsemble]);
+   869→
+   870→  // ===== AUTO-DECISION EFFECT (ROLLING WINDOW + CONFIDENCE-WEIGHTED + ADAPTIVE DECAY) =====
+   871→  // USER POLICY:
+   872→  //   - Rolling window of the LAST 15 evaluated spins (slides: new spin in, oldest out).
+   873→  //   - After each new spin (once ≥15 evaluated), compute CONFIDENCE-WEIGHTED normal vs
+   874→  //     inverted hit rates over the current 15-spin window. High-confidence bets count
+   875→  //     more than low-confidence ones (a 90%-confidence miss is more informative than
+   876→  //     a 56%-confidence miss).
+   877→  //   - If EITHER mode's weighted hit rate ≥ the effective threshold → LOCK that mode.
+   878→  //   - ADAPTIVE THRESHOLD DECAY: if calibrating for a long time (30+ spins past the
+   879→  //     window) without locking, gradually lower the threshold by 1% per 5 spins down
+   880→  //     to a floor of 55%. This prevents infinite calibration on noisy data.
+   881→  //   - If neither meets the threshold → continue calibrating (window keeps sliding).
+   882→  //   - Lock is permanent until user clicks "Re-calibrate" or history is cleared.
+   883→  useEffect(() => {
+   884→    if (!autoInvertEnabled) return;
+   885→
+   886→    // Auto-unlock if history was cleared (new session / reset)
+   887→    if (modeLocked && modeLockedAtBits > 0 && sxBits.length < modeLockedAtBits) {
+   888→      setModeLocked(false);
+   889→      setModeLockedAtBits(0);
+   890→      return;
+   891→    }
+   892→
+   893→    // If already locked, just update display — no re-evaluation
+   894→    if (modeLocked) {
+   895→      setAutoInvertStats(prev => ({
+   896→        ...prev,
+   897→        chosenMode: sxInvert ? 'inverted' : 'normal',
+   898→        reason: `🔒 LOCKED at spin ${modeLockedAtBits} — ${sxInvert ? 'INVERTED' : 'NORMAL'} mode (no more changes)`,
+   899→      }));
+   900→      return;
+   901→    }
+   902→
+   903→    const WINDOW_SIZE = 15;
+   904→    const MIN_BETS = 8; // raised from 5 → need 8+ bets for statistical confidence
+   905→    // ===== PRE-LOCK VALIDATION CONSTANTS =====
+   906→    // These prevent locking on NOISE — the root cause of "mode change korleo miss" cycles.
+   907→    const ABSOLUTE_FLOOR = 0.58;   // winner must hit ≥58% (above coin-flip edge)
+   908→    const MIN_GAP = 0.15;          // winner must be ≥15% better than loser (clear winner)
+   909→
+   910→    // Need at least 15 evaluated spins before the rolling window is full
+   911→    if (sxBits.length < WINDOW_SIZE) {
+   912→      setAutoInvertStats(prev => ({
+   913→        ...prev,
+   914→        chosenMode: sxInvert ? 'inverted' : 'normal',
+   915→        reason: `Calibrating — ${sxBits.length}/${WINDOW_SIZE} spins (rolling window starts at 15)`,
+   916→      }));
+   917→      return;
+   918→    }
+   919→
+   920→    // ROLLING WINDOW: take the LAST 15 evaluated spins
+   921→    const window = sxRawDecisionHistoryRef.current.slice(-WINDOW_SIZE);
+   922→
+   923→    // ===== COMPREHENSIVE DUAL-MODE ANALYSIS =====
+   924→    // For each mode (normal + inverted), track FIVE metrics over the rolling window:
+   925→    //   1. Hit rate (confidence-weighted) — accuracy of bets
+   926→    //   2. Total hits — raw count of correct bets
+   927→    //   3. Current streak — consecutive hits at the end of the window (momentum)
+   928→    //   4. Consistency — % of bets that were correct, unweighted (stability measure)
+   929→    //   5. Projected hits — expected hits in the NEXT 15 spins = rate × expected bets
+   930→    // The lock decision uses a COMPOSITE SCORE that rewards both accuracy AND volume,
+   931→    // so the system locks the mode that will produce the MOST HITS going forward.
+   932→    let normalWeightedHits = 0, normalWeightTotal = 0;
+   933→    let normalHits = 0, normalBets = 0;
+   934→    let normalStreak = 0;
+   935→    const normalResults: boolean[] = []; // per-bet correct/wrong for consistency calc
+   936→    for (const { decision, actual, confidence } of window) {
+   937→      if (decision === 'BET WIN' || decision === 'BET MISS') {
+   938→        const weight = Math.max(0.1, Math.min(1.0, confidence / 100));
+   939→        normalBets++;
+   940→        normalWeightTotal += weight;
+   941→        const normalCorrect = (decision === 'BET WIN' && actual === 1) || (decision === 'BET MISS' && actual === 0);
+   942→        normalResults.push(normalCorrect);
+   943→        if (normalCorrect) {
+   944→          normalHits++;
+   945→          normalWeightedHits += weight;
+   946→          normalStreak++;
+   947→        } else {
+   948→          normalStreak = 0;
+   949→        }
+   950→      }
+   951→    }
+   952→    const invertedHits = normalBets - normalHits;
+   953→    const invertedBets = normalBets;
+   954→    const invertedWeightedHits = normalWeightTotal - normalWeightedHits;
+   955→    // Inverted streak = count of inverted-correct at the END of the window
+   956→    let invertedStreak = 0;
+   957→    for (let i = normalResults.length - 1; i >= 0; i--) {
+   958→      // inverted correct = NOT normal correct
+   959→      if (!normalResults[i]) invertedStreak++; else break;
+   960→    }
+   961→
+   962→    // Weighted rates (accuracy — used for threshold check)
+   963→    const normalRate = normalWeightTotal > 0 ? normalWeightedHits / normalWeightTotal : 0;
+   964→    const invertedRate = normalWeightTotal > 0 ? invertedWeightedHits / normalWeightTotal : 0;
+   965→    // Consistency = unweighted hit rate (stability — how reliable the mode is spin-to-spin)
+   966→    const normalConsistency = normalBets > 0 ? normalHits / normalBets : 0;
+   967→    const invertedConsistency = normalBets > 0 ? invertedHits / normalBets : 0;
+   968→    // Projected hits in next 15 spins = rate × (expected bets in 15 spins)
+   969→    // expected bets = (bets in current window / window size) × next window size
+   970→    const expectedBetsNext15 = normalBets > 0 ? (normalBets / WINDOW_SIZE) * WINDOW_SIZE : 0;
+   971→    const normalProjected = normalRate * expectedBetsNext15;
+   972→    const invertedProjected = invertedRate * expectedBetsNext15;
+   973→
+   974→    // Not enough bets in the window yet — can't compute a meaningful %
+   975→    if (normalBets < MIN_BETS) {
+   976→      setAutoInvertStats({
+   977→        normalHits, normalBets, invertedHits, invertedBets,
+   978→        normalRate, invertedRate,
+   979→        normalStreak, invertedStreak,
+   980→        normalConsistency, invertedConsistency,
+   981→        normalProjected, invertedProjected,
+   982→        chosenMode: 'normal',
+   983→        reason: `Calibrating — ${normalBets}/${MIN_BETS} bets in window (need ≥${MIN_BETS} to evaluate %) · rolling 15-spin window`,
+   984→        winnerMargin: 0,
+   985→      });
+   986→      return;
+   987→    }
+   988→
+   989→    // ===== ADAPTIVE THRESHOLD DECAY =====
+   990→    const DECAY_START = WINDOW_SIZE + 30;
+   991→    const DECAY_FLOOR = 55;
+   992→    let effectiveThreshold = decisionThreshold;
+   993→    let decayNote = '';
+   994→    if (sxBits.length > DECAY_START) {
+   995→      const extraSpins = sxBits.length - DECAY_START;
+   996→      const decaySteps = Math.floor(extraSpins / 5);
+   997→      const decayed = Math.max(DECAY_FLOOR, decisionThreshold - decaySteps);
+   998→      if (decayed < decisionThreshold) {
+   999→        effectiveThreshold = decayed;
+  1000→        decayNote = ` · threshold decayed ${decisionThreshold - decayed}% (long calibration)`;
+  1001→      }
+  1002→    }
+  1003→
+  1004→    const threshold = effectiveThreshold / 100;
+  1005→    const pct = (r: number) => `${(r * 100).toFixed(0)}%`;
+  1006→
+  1007→    // ===== COMPOSITE SCORE (rewards BOTH accuracy AND volume) =====
+  1008→    const normalScore = 0.50 * normalRate
+  1009→      + 0.25 * normalConsistency
+  1010→      + 0.15 * Math.min(1, normalStreak / 4)
+  1011→      + 0.10 * (normalProjected / 15);
+  1012→    const invertedScore = 0.50 * invertedRate
+  1013→      + 0.25 * invertedConsistency
+  1014→      + 0.15 * Math.min(1, invertedStreak / 4)
+  1015→      + 0.10 * (invertedProjected / 15);
+  1016→    const winnerMargin = Math.abs(normalScore - invertedScore);
+  1017→
+  1018→    // ===== STABILITY SCORE (variance-based) =====
+  1019→    // Measures how volatile the normal-mode results are. High variance = don't lock.
+  1020→    // Computed as 1 - coefficient of variation of the rolling 5-bet hit rates.
+  1021→    // If results bounce around (win, lose, win, lose...), variance is high → stability low.
+  1022→    const halfLen = Math.floor(normalResults.length / 2);
+  1023→    const firstHalfHits = normalResults.slice(0, halfLen).filter(Boolean).length;
+  1024→    const secondHalfHits = normalResults.slice(halfLen).filter(Boolean).length;
+  1025→    const firstHalfRate = halfLen > 0 ? firstHalfHits / halfLen : 0;
+  1026→    const secondHalfRate = (normalResults.length - halfLen) > 0 ? secondHalfHits / (normalResults.length - halfLen) : 0;
+  1027→    // Sub-window stability: winner must win in BOTH halves (not just one lucky stretch)
+  1028→    const normalWinsFirstHalf = firstHalfRate >= 0.5;
+  1029→    const normalWinsSecondHalf = secondHalfRate >= 0.5;
+  1030→    const normalStable = normalWinsFirstHalf && normalWinsSecondHalf;
+  1031→    const invertedStable = !normalWinsFirstHalf && !normalWinsSecondHalf;
+  1032→    // Stability score 0-1: how consistent is the winner across both halves
+  1033→    const stabilityScore = 1 - Math.abs(firstHalfRate - secondHalfRate); // 1 = perfectly stable, 0 = totally volatile
+  1034→
+  1035→    // ===== PRE-LOCK VALIDATION GATE =====
+  1036→    // The KEY fix for "mode change korleo miss" cycles. Before locking, verify:
+  1037→    //   1. Winner's absolute rate ≥ 58% (above coin-flip edge — don't lock on noise)
+  1038→    //   2. Gap between winner and loser ≥ 15% (clear winner, not a toss-up)
+  1039→    //   3. Winner is STABLE across both sub-window halves (not a lucky streak)
+  1040→    //   4. Stability score ≥ 0.5 (not too volatile)
+  1041→    // If ANY check fails → don't lock, keep calibrating. This prevents bad locks.
+  1042→    const leaderIsNormal = normalScore >= invertedScore;
+  1043→    const leaderRate = leaderIsNormal ? normalRate : invertedRate;
+  1044→    const loserRate = leaderIsNormal ? invertedRate : normalRate;
+  1045→    const leaderStable = leaderIsNormal ? normalStable : invertedStable;
+  1046→    const gap = leaderRate - loserRate;
+  1047→
+  1048→    const meetsThreshold = leaderRate >= threshold;
+  1049→    const meetsAbsoluteFloor = leaderRate >= ABSOLUTE_FLOOR;
+  1050→    const meetsGap = gap >= MIN_GAP;
+  1051→    const meetsStability = leaderStable && stabilityScore >= 0.5;
+  1052→
+  1053→    const canLock = meetsThreshold && meetsAbsoluteFloor && meetsGap && meetsStability;
+  1054→
+  1055→    // Build a validation report showing which checks passed/failed
+  1056→    const validationChecks: string[] = [];
+  1057→    validationChecks.push(`${meetsThreshold ? '✓' : '✗'} rate ${pct(leaderRate)} ≥ ${effectiveThreshold}%`);
+  1058→    validationChecks.push(`${meetsAbsoluteFloor ? '✓' : '✗'} floor ${pct(leaderRate)} ≥ ${pct(ABSOLUTE_FLOOR)}`);
+  1059→    validationChecks.push(`${meetsGap ? '✓' : '✗'} gap ${pct(gap)} ≥ ${pct(MIN_GAP)}`);
+  1060→    validationChecks.push(`${meetsStability ? '✓' : '✗'} stable (${pct(stabilityScore)})`);
+  1061→    const validationReport = validationChecks.join(' · ');
+  1062→
+  1063→    // Check if either mode meets ALL validation checks → LOCK the winner
+  1064→    if (canLock && leaderIsNormal) {
+  1065→      setAutoInvertStats({
+  1066→        normalHits, normalBets, invertedHits, invertedBets,
+  1067→        normalRate, invertedRate,
+  1068→        normalStreak, invertedStreak,
+  1069→        normalConsistency, invertedConsistency,
+  1070→        normalProjected, invertedProjected,
+  1071→        chosenMode: 'normal',
+  1072→        reason: `🔒 LOCKED: Normal — ${pct(normalRate)} rate · gap ${pct(gap)} · stable ${pct(stabilityScore)} · ${normalHits}/${normalBets} hits · ${normalProjected.toFixed(1)} projected`,
+  1073→        winnerMargin,
+  1074→      });
+  1075→      if (sxInvert) setSxInvert(false);
+  1076→      setModeLocked(true);
+  1077→      setModeLockedAtBits(sxBits.length);
+  1078→    } else if (canLock && !leaderIsNormal) {
+  1079→      setAutoInvertStats({
+  1080→        normalHits, normalBets, invertedHits, invertedBets,
+  1081→        normalRate, invertedRate,
+  1082→        normalStreak, invertedStreak,
+  1083→        normalConsistency, invertedConsistency,
+  1084→        normalProjected, invertedProjected,
+  1085→        chosenMode: 'inverted',
+  1086→        reason: `🔒 LOCKED: Inverted — ${pct(invertedRate)} rate · gap ${pct(gap)} · stable ${pct(stabilityScore)} · ${invertedHits}/${invertedBets} hits · ${invertedProjected.toFixed(1)} projected`,
+  1087→        winnerMargin,
+  1088→      });
+  1089→      if (!sxInvert) setSxInvert(true);
+  1090→      setModeLocked(true);
+  1091→      setModeLockedAtBits(sxBits.length);
+  1092→    } else {
+  1093→      // Cannot lock yet — show WHY (which validation check failed) so the user understands
+  1094→      const leader = leaderIsNormal ? 'Normal' : 'Inverted';
+  1095→      setAutoInvertStats({
+  1096→        normalHits, normalBets, invertedHits, invertedBets,
+  1097→        normalRate, invertedRate,
+  1098→        normalStreak, invertedStreak,
+  1099→        normalConsistency, invertedConsistency,
+  1100→        normalProjected, invertedProjected,
+  1101→        chosenMode: leader.toLowerCase() as 'normal' | 'inverted',
+  1102→        reason: `Calibrating — ${leader} leads ${pct(leaderRate)} but can't lock yet: ${validationReport}${decayNote}`,
+  1103→        winnerMargin,
+  1104→      });
+  1105→    }
+  1106→  }, [sxBits, autoInvertEnabled, modeLocked, modeLockedAtBits, sxInvert, decisionThreshold]);
+  1107→
+  1108→  // ===== POST-LOCK MONITORING (auto-escape bad locks) =====
+  1109→  // USER PROBLEM: "lock hoyar por ow prediction miss hoy, mode change kore ow miss hoy"
+  1110→  // FIX: After locking, continuously monitor the locked mode's performance. If it starts
+  1111→  // consistently missing (5+ misses in last 8 post-lock bets, or 3+ consecutive misses
+  1112→  // in recovery), AUTO-UNLOCK and re-calibrate. This escapes bad locks that would
+  1113→  // otherwise keep losing forever.
+  1114→  useEffect(() => {
+  1115→    if (!modeLocked || modeLockedAtBits === 0) return;
+  1116→    // Get all post-lock decision-outcome pairs
+  1117→    const postLockPairs = sxRawDecisionHistoryRef.current.slice(modeLockedAtBits);
+  1118→    if (postLockPairs.length < 5) return; // need at least 5 post-lock bets to evaluate
+  1119→
+  1120→    // Count misses in the LOCKED mode over the last 8 post-lock bets
+  1121→    const recentPostLock = postLockPairs.slice(-8);
+  1122→    let postLockMisses = 0;
+  1123→    let postLockBets = 0;
+  1124→    for (const { decision, actual } of recentPostLock) {
+  1125→      if (decision === 'BET WIN' || decision === 'BET MISS') {
+  1126→        postLockBets++;
+  1127→        // The locked mode's correctness depends on sxInvert at lock time.
+  1128→        // If locked normal: correct = (BET WIN & actual=1) || (BET MISS & actual=0)
+  1129→        // If locked inverted: correct = (BET WIN & actual=0) || (BET MISS & actual=1)
+  1130→        const lockedInverted = sxInvert;
+  1131→        const correct = lockedInverted
+  1132→          ? (decision === 'BET WIN' && actual === 0) || (decision === 'BET MISS' && actual === 1)
+  1133→          : (decision === 'BET WIN' && actual === 1) || (decision === 'BET MISS' && actual === 0);
+  1134→        if (!correct) postLockMisses++;
+  1135→      }
+  1136→    }
+  1137→
+  1138→    // AUTO-UNLOCK if the locked mode is failing badly:
+  1139→    //   - 5+ misses in last 8 post-lock bets (≥62.5% miss rate), OR
+  1140→    //   - All 5 most recent post-lock bets missed (total collapse)
+  1141→    const shouldAutoUnlock =
+  1142→      (postLockBets >= 5 && postLockMisses >= 5) ||
+  1143→      (postLockBets >= 5 && postLockMisses === postLockBets);
+  1144→
+  1145→    if (shouldAutoUnlock) {
+  1146→      console.log(`[AutoDecision] Auto-unlocking: ${postLockMisses}/${postLockBets} post-lock bets missed — escaping bad lock`);
+  1147→      setModeLocked(false);
+  1148→      setModeLockedAtBits(0);
+  1149→    }
+  1150→  }, [sxBits, modeLocked, modeLockedAtBits, sxInvert]);
+  1151→
+  1152→  // Persist the 63 models' learning state to localStorage
+  1153→  useEffect(() => { saveModels(sxModels); }, [sxModels]);
+  1154→
+  1155→  // Classical analysis (x4 engine) on the same auto-fed sequence
+  1156→  const sxAnalysis = useMemo<SurvivorAnalysisResult>(() => {
+  1157→    const raw = history
+  1158→      .filter(e => e.result === 'WIN' || e.result === 'MISS')
+  1159→      .map(e => e.isWin ? 'win' : 'miss')
+  1160→      .join(',');
+  1161→    return survivorAnalyze(raw);
+  1162→  }, [history]);
+  1163→
+  1164→  const sxReset = useCallback(() => {
+  1165→    setSxModels(resetLearning());
+  1166→    sxPrevVotesRef.current = new Map();
+  1167→    sxPrevLenRef.current = 0;
+  1168→    setSxInvertHistory([]);
+  1169→    sxRawDecisionHistoryRef.current = [];
+  1170→    sxCurrentRawDecisionRef.current = 'WAIT';
+  1171→    sxCurrentRawConfidenceRef.current = 0;
+  1172→    // Clear mode lock so a fresh 15-spin calibration cycle starts after reset
+  1173→    setModeLocked(false);
+  1174→    setModeLockedAtBits(0);
+  1175→  }, []);
+  1176→
+  1177→  // ===== SESSION MANAGER =====
+  1178→  const [sessionList, setSessionList] = useState<SessionInfo[]>([]);
+  1179→  const [sessionLoading, setSessionLoading] = useState(false);
+  1180→  const [sessionFilterStart, setSessionFilterStart] = useState('');
+  1181→  const [sessionFilterEnd, setSessionFilterEnd] = useState('');
+  1182→  const [sessionPanelOpen, setSessionPanelOpen] = useState(false);
+  1183→  const [sessionImportText, setSessionImportText] = useState('');
+  1184→  const [sessionShowImport, setSessionShowImport] = useState(false);
+  1185→  const [sessionConfirmDelete, setSessionConfirmDelete] = useState<string | null>(null);
+  1186→  const [sessionMessage, setSessionMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  1187→
+  1188→  // Load the session list from the backend
+  1189→  const refreshSessions = useCallback(async () => {
+  1190→    setSessionLoading(true);
+  1191→    try {
+  1192→      const res = await fetch('/api/roulette', {
+  1193→        method: 'POST',
+  1194→        headers: { 'Content-Type': 'application/json' },
+  1195→        body: JSON.stringify({ action: 'listSessions' }),
+  1196→      });
+  1197→      const data = await safeJson<{ success?: boolean; sessions?: SessionInfo[] }>(res);
+  1198→      if (data.success && Array.isArray(data.sessions)) {
+  1199→        setSessionList(data.sessions);
+  1200→      }
+  1201→    } catch (err) {
+  1202→      console.error('Session list error:', err);
+  1203→    } finally {
+  1204→      setSessionLoading(false);
+  1205→    }
+  1206→  }, []);
+  1207→
+  1208→  // Start a brand-new session (generates a new session ID, resets engine)
+  1209→  const startNewSession = useCallback(async () => {
+  1210→    try {
+  1211→      const res = await fetch('/api/roulette', {
+  1212→        method: 'POST',
+  1213→        headers: { 'Content-Type': 'application/json' },
+  1214→        body: JSON.stringify({ action: 'newSession', sessionId }),
+  1215→      });
+  1216→      const data = await safeJson<{ success?: boolean; sessionId?: string }>(res);
+  1217→      if (data.success && data.sessionId) {
+  1218→        // Update the stored session ID so future spins go to the new session
+  1219→        if (typeof window !== 'undefined') {
+  1220→          localStorage.setItem('roulette-session-id', data.sessionId);
+  1221→        }
+  1222→        // Reload the page to fully reset state with the new session
+  1223→        window.location.reload();
+  1224→      }
+  1225→    } catch (err) {
+  1226→      setSessionMessage({ type: 'error', text: 'নতুন সেশন তৈরি ব্যর্থ: ' + String(err) });
+  1227→    }
+  1228→  }, [sessionId]);
+  1229→
+  1230→  // Load (switch to) an existing session
+  1231→  const loadSession = useCallback(async (targetSid: string) => {
+  1232→    if (typeof window !== 'undefined') {
+  1233→      localStorage.setItem('roulette-session-id', targetSid);
+  1234→    }
+  1235→    // Reload the page so the engine replays the loaded session's spins
+  1236→    window.location.reload();
+  1237→  }, []);
+  1238→
+  1239→  // Delete a session
+  1240→  const deleteSessionById = useCallback(async (targetSid: string) => {
+  1241→    try {
+  1242→      const res = await fetch('/api/roulette', {
+  1243→        method: 'POST',
+  1244→        headers: { 'Content-Type': 'application/json' },
+  1245→        body: JSON.stringify({ action: 'deleteSession', sessionId, targetSessionId: targetSid }),
+  1246→      });
+  1247→      const data = await safeJson<{ success?: boolean; spinsDeleted?: number }>(res);
+  1248→      if (data.success) {
+  1249→        setSessionMessage({ type: 'success', text: `সেশন মুছে ফেলা হয়েছে (${data.spinsDeleted || 0} spins)` });
+  1250→        setSessionConfirmDelete(null);
+  1251→        await refreshSessions();
+  1252→        // If we deleted the current session, start fresh
+  1253→        if (targetSid === sessionId) {
+  1254→          startNewSession();
+  1255→        }
+  1256→      } else {
+  1257→        setSessionMessage({ type: 'error', text: 'মুছতে সমস্যা হয়েছে' });
+  1258→      }
+  1259→    } catch (err) {
+  1260→      setSessionMessage({ type: 'error', text: 'Delete error: ' + String(err) });
+  1261→    }
+  1262→  }, [sessionId, refreshSessions, startNewSession]);
+  1263→
+  1264→  // Download a session as JSON file
+  1265→  const downloadSession = useCallback(async (targetSid: string) => {
+  1266→    try {
+  1267→      const res = await fetch('/api/roulette', {
+  1268→        method: 'POST',
+  1269→        headers: { 'Content-Type': 'application/json' },
+  1270→        body: JSON.stringify({ action: 'exportSession', sessionId, targetSessionId: targetSid }),
+  1271→      });
+  1272→      const data = await safeJson<{ success?: boolean; spins?: unknown[] }>(res);
+  1273→      if (data.success && data.spins) {
+  1274→        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  1275→        const url = URL.createObjectURL(blob);
+  1276→        const a = document.createElement('a');
+  1277→        a.href = url;
+  1278→        a.download = `session-${targetSid}-${Date.now()}.json`;
+  1279→        document.body.appendChild(a);
+  1280→        a.click();
+  1281→        document.body.removeChild(a);
+  1282→        URL.revokeObjectURL(url);
+  1283→        setSessionMessage({ type: 'success', text: 'সেশন ডাউনলোড হয়েছে' });
+  1284→      } else {
+  1285→        setSessionMessage({ type: 'error', text: 'ডাউনলোড ব্যর্থ' });
+  1286→      }
+  1287→    } catch (err) {
+  1288→      setSessionMessage({ type: 'error', text: 'Download error: ' + String(err) });
+  1289→    }
+  1290→  }, [sessionId]);
+  1291→
+  1292→  // Import a session from JSON text
+  1293→  const importSession = useCallback(async () => {
+  1294→    try {
+  1295→      const parsed = JSON.parse(sessionImportText);
+  1296→      const spins = Array.isArray(parsed.spins) ? parsed.spins : [];
+  1297→      if (spins.length === 0) {
+  1298→        setSessionMessage({ type: 'error', text: 'ফাইলে কোনো স্পিন নেই' });
+  1299→        return;
+  1300→      }
+  1301→      const importSid = parsed.sessionId || `session-imported-${Date.now()}`;
+  1302→      const res = await fetch('/api/roulette', {
+  1303→        method: 'POST',
+  1304→        headers: { 'Content-Type': 'application/json' },
+  1305→        body: JSON.stringify({ action: 'importSession', sessionId: importSid, spins }),
+  1306→      });
+  1307→      const data = await safeJson<{ success?: boolean; spinsImported?: number }>(res);
+  1308→      if (data.success) {
+  1309→        setSessionMessage({ type: 'success', text: `${data.spinsImported || 0} স্পিন ইমপোর্ট হয়েছে` });
+  1310→        setSessionImportText('');
+  1311→        setSessionShowImport(false);
+  1312→        await refreshSessions();
+  1313→      } else {
+  1314→        setSessionMessage({ type: 'error', text: 'ইমপোর্ট ব্যর্থ' });
+  1315→      }
+  1316→    } catch (err) {
+  1317→      setSessionMessage({ type: 'error', text: 'Invalid JSON: ' + String(err) });
+  1318→    }
+  1319→  }, [sessionImportText, refreshSessions]);
+  1320→
+  1321→  // Handle file upload for import
+  1322→  const handleImportFile = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+  1323→    const file = e.target.files?.[0];
+  1324→    if (!file) return;
+  1325→    const reader = new FileReader();
+  1326→    reader.onload = (ev) => {
+  1327→      setSessionImportText(String(ev.target?.result || ''));
+  1328→    };
+  1329→    reader.readAsText(file);
+  1330→  }, []);
+  1331→
+  1332→  // Filtered session list by date range
+  1333→  const filteredSessions = useMemo(() => {
+  1334→    if (!sessionFilterStart && !sessionFilterEnd) return sessionList;
+  1335→    const start = sessionFilterStart ? new Date(sessionFilterStart + 'T00:00:00') : null;
+  1336→    const end = sessionFilterEnd ? new Date(sessionFilterEnd + 'T23:59:59') : null;
+  1337→    return sessionList.filter((s) => {
+  1338→      const d = s.lastActive;
+  1339→      if (start && d < start) return false;
+  1340→      if (end && d > end) return false;
+  1341→      return true;
+  1342→    });
+  1343→  }, [sessionList, sessionFilterStart, sessionFilterEnd]);
+  1344→
+  1345→  // ---- Shared state update helper ----
+  1346→  // Extracted from apiCall() so loadHistory() and mount getState can reuse the same logic
+  1347→  const applyApiState = useCallback((data: Record<string, unknown>) => {
+  1348→    if (data.spins) {
+  1349→      setSpins(data.spins.map((s: SpinData) => ({
+  1350→        number: s.number ?? s,
+  1351→        color: getColor(s.number ?? s),
+  1352→        timestamp: s.timestamp ?? Date.now(),
+  1353→      })));
+  1354→    }
+  1355→    if (data.totalSpins !== undefined) setTotalSpins(data.totalSpins as number);
+  1356→    if (data.prediction) setPrediction(data.prediction as SystemPrediction);
+  1357→    if (data.history) setHistory(data.history as ApiHistoryEntry[]);
+  1358→    if (data.colorDistribution) setColorDistribution(data.colorDistribution as Record<string, number>);
+  1359→    if (data.recentWinRate !== undefined) setRecentWinRate(data.recentWinRate as number);
+  1360→    if (data.metaInfo) setMetaInfo(data.metaInfo as MetaInfo);
+  1361→    // BET / WAIT / SKIP confidence gate
+  1362→    if (data.betAction) setBetAction(data.betAction as 'BET' | 'WAIT' | 'SKIP');
+  1363→    else if (data.prediction) {
+  1364→      const conf = (data.prediction as SystemPrediction).combined?.confidence ?? 0.5;
+  1365→      setBetAction(conf >= 0.56 ? 'BET' : conf >= 0.5 ? 'WAIT' : 'SKIP');
+  1366→    }
+  1367→
+  1368→    // Stats
+  1369→    if (data.stats) {
+  1370→      const s = data.stats as Record<string, unknown>;
+  1371→      if (s.totalSpins !== undefined) setTotalSpins(s.totalSpins as number);
+  1372→      if (s.winRate !== undefined) setWinRate(s.winRate as number);
+  1373→      if (s.score !== undefined) setScore(s.score as number);
+  1374→      if (s.entropy) {
+  1375→        const ent = s.entropy as Record<string, unknown>;
+  1376→        setEntropyScore((ent.recentEntropy as number) ?? 1.585);
+  1377→        setSignalQuality(1 - ((ent.recentEntropy as number) ?? 1.585) / 1.585);
+  1378→      }
+  1379→      if (s.anomaly) {
+  1380→        setAnomalyDetected((s.anomaly as Record<string, unknown>).isAnomaly as boolean ?? false);
+  1381→      }
+  1382→      if (s.oscillation) {
+  1383→        setOscillationDetected((s.oscillation as Record<string, unknown>).detected as boolean ?? false);
+  1384→      }
+  1385→      if (s.chiSquare) {
+  1386→        setChiSquareSignificant((s.chiSquare as Record<string, unknown>).isSignificant as boolean ?? false);
+  1387→      }
+  1388→      if (s.bayesian) {
+  1389→        setBayesianEvidence((s.bayesian as Record<string, unknown>).evidenceCount as number ?? 0);
+  1390→      }
+  1391→      if (s.metaLearner) {
+  1392→        setMetaBestSystem((s.metaLearner as Record<string, unknown>).bestSubsystem as string ?? 'combined');
+  1393→      }
+  1394→    }
+  1395→
+  1396→    // Learning insights
+  1397→    if (data.learningInsights) {
+  1398→      setLearningInsights(data.learningInsights as LearningInsights);
+  1399→    }
+  1400→
+  1401→    // Persistent stats
+  1402→    if (data.persistentStats) {
+  1403→      setPersistentStats(data.persistentStats as PersistentStats);
+  1404→    }
+  1405→
+  1406→    // Historical spins loaded (cross-session learning)
+  1407→    if (data.historicalSpinsLoaded !== undefined) {
+  1408→      setHistoricalSpinsLoaded(data.historicalSpinsLoaded as number);
+  1409→    }
+  1410→
+  1411→    // Auto-train status
+  1412→    if (data.autoTrainStatus) {
+  1413→      setAutoTrainStatus(data.autoTrainStatus as typeof autoTrainStatus);
+  1414→    }
+  1415→
+  1416→    // ===== FINAL PREDICTION color history tracking =====
+  1417→    // ===== RELOAD DETECTION =====
+  1418→    // If there's NO previousResult, this is a reload (getState/loadHistory/page refresh),
+  1419→    // NOT a live spin. In that case, recompute the FUSED Final Prediction color (AI
+  1420→    // Combined + simplified Survivor X) for each historical entry — NOT just the AI
+  1421→    // Combined color. This matches the actual Final Prediction the user saw and followed.
+  1422→    //   SX logic (simplified, same as server-side updateFinalPredictionStore):
+  1423→    //     last 5 colors before this prediction → ≥3 of one color = BET WIN (keep AI)
+  1424→    //     otherwise = BET MISS (invert AI color)
+  1425→    //   6-spin gate: Final Prediction is null for the first 5 entries (totalSpins < 6).
+  1426→    if (!data.previousResult && data.history) {
+  1427→      const h = data.history as ApiHistoryEntry[];
+  1428→      setFinalPredictionColorHistory(h.map((entry, i) => {
+  1429→        const aiColor = entry.predictedColor;
+  1430→        if (!aiColor) return null;
+  1431→        // 6-spin gate: entry i ≈ spin (i+2); prediction made when totalSpins ≈ (i+1).
+  1432→        // Gate passes when (i+1) >= 6 → i >= 5.
+  1433→        if (i < 5) return null;
+  1434→        // Simplified SX: last 5 colors before this prediction
+  1435→        const priorColors: Color[] = h.slice(0, i)
+  1436→          .map(e => getBettableColor(e.triggerNumber))
+  1437→          .filter((c): c is Color => c !== null);
+  1438→        const last5 = priorColors.slice(-5);
+  1439→        if (last5.length < 3) return aiColor; // SX warming up → keep AI color
+  1440→        const lowCount = last5.filter(c => c === 'low').length;
+  1441→        const highCount = last5.length - lowCount;
+  1442→        if (lowCount >= 3 || highCount >= 3) {
+  1443→          return aiColor; // BET WIN → keep AI color
+  1444→        }
+  1445→        return aiColor === 'low' ? 'high' : 'low'; // BET MISS → invert AI color
+  1446→      }));
+  1447→      if (h.length > 0) {
+  1448→        lastScoredUniqueIdRef.current = h[h.length - 1].uniqueId;
+  1449→      }
+  1450→    }
+  1451→
+  1452→    // ===== LIVE SPIN: Final Prediction color history tracking =====
+  1453→    // Only for live spins (data.previousResult present). Records the Final Prediction
+  1454→    // color that was DISPLAYED before this spin arrived (P1).
+  1455→    // Uses prevFinalPredictionRef which holds the ACTUAL fused Final Prediction color
+  1456→    // (AI Combined + Survivor X) that was displayed to the user — NOT the AI Combined
+  1457→    // color alone. This ensures the Auto-Click History +/- matches the Final Prediction.
+  1458→    if (data.previousResult) {
+  1459→      const histAll = (data.history as ApiHistoryEntry[] | undefined) ?? [];
+  1460→      const latestEntryAll = histAll.length > 0 ? histAll[histAll.length - 1] : null;
+  1461→      const latestUidAll = latestEntryAll?.uniqueId ?? null;
+  1462→      if (latestUidAll !== null && latestUidAll !== lastScoredUniqueIdRef.current) {
+  1463→        lastScoredUniqueIdRef.current = latestUidAll;
+  1464→        // Use the ACTUAL displayed Final Prediction color (fused AI + SX),
+  1465→        // NOT the AI Combined color. prevFinalPredictionRef holds the Final
+  1466→        // Prediction that was displayed before this spin arrived (P1).
+  1467→        const predColor = prevFinalPredictionRef.current;
+  1468→        setFinalPredictionColorHistory(prev => [...prev, predColor]);
+  1469→      }
+  1470→    }
+  1471→
+  1472→    // Previous result — use P1 colors (the prediction that was evaluated)
+  1473→    if (data.previousResult) {
+  1474→      const pr = data.previousResult as Record<string, unknown>;
+  1475→      const prevNumber = (pr.previousNumber as number) ?? 0;
+  1476→      const prevColor = getColor(prevNumber);
+  1477→      const prevBettable = getBettableColor(prevNumber);
+  1478→      const p1Colors = data.prevPredictionColors
+  1479→        ? {
+  1480→            s1: (data.prevPredictionColors as Record<string, Color | null>).system1,
+  1481→            s2: (data.prevPredictionColors as Record<string, Color | null>).system2,
+  1482→            s3: (data.prevPredictionColors as Record<string, Color | null>).system3,
+  1483→            combined: (data.prevPredictionColors as Record<string, Color | null>).combined,
+  1484→          }
+  1485→        : data.prediction
+  1486→          ? {
+  1487→              s1: (data.prediction as SystemPrediction).system1?.color ?? null,
+  1488→              s2: (data.prediction as SystemPrediction).system2?.color ?? null,
+  1489→              s3: (data.prediction as SystemPrediction).system3?.color ?? null,
+  1490→              combined: (data.prediction as SystemPrediction).combined?.color ?? null,
+  1491→            }
+  1492→          : { s1: null as Color | null, s2: null as Color | null, s3: null as Color | null, combined: null as Color | null };
+  1493→      setPreviousResult({
+  1494→        system1: prevBettable !== null && p1Colors.s1 === prevBettable,
+  1495→        system2: prevBettable !== null && p1Colors.s2 === prevBettable,
+  1496→        system3: prevBettable !== null && p1Colors.s3 === prevBettable,
+  1497→        combined: prevBettable !== null && p1Colors.combined === prevBettable,
+  1498→        previousNumber: prevNumber,
+  1499→        previousColor: prevColor,
+  1500→      });
+  1501→
+  1502→      // ===== FINAL PREDICTION result tracking (sticky panel) =====
+  1503→      // prevFinalPredictionRef holds P1's final-prediction color. Compare to actual.
+  1504→      const hist = (data.history as ApiHistoryEntry[] | undefined) ?? [];
+  1505→      const latestEntry = hist.length > 0 ? hist[hist.length - 1] : null;
+  1506→      const latestUid = latestEntry?.uniqueId ?? null;
+  1507→      if (latestUid !== null) {
+  1508→        const predColor = prevFinalPredictionRef.current;
+  1509→        if (predColor) {
+  1510→          const isWin = prevBettable !== null && predColor === prevBettable;
+  1511→          setFinalResult({ isWin, actualColor: prevColor, predictedColor: predColor });
+  1512→          setFinalStats(prev => {
+  1513→            const wins = prev.wins + (isWin ? 1 : 0);
+  1514→            const losses = prev.losses + (isWin ? 0 : 1);
+  1515→            const streak = isWin ? prev.streak + 1 : 0;
+  1516→            const bestStreak = Math.max(prev.bestStreak, streak);
+  1517→            return { wins, losses, streak, bestStreak };
+  1518→          });
+  1519→          // ===== RECOVERY MODE tracking =====
+  1520→          // Increment consecutive misses on a loss; reset to 0 on a win.
+  1521→          // Only counts in the LOCKED mode (post-calibration real bets).
+  1522→          setRecoveryMisses(prev => isWin ? 0 : prev + 1);
+  1523→        }
+  1524→      }
+  1525→
+  1526→      if (pr.isWin) {
+  1527→        setResultFlash('win');
+  1528→        setTimeout(() => setResultFlash(null), 1500);
+  1529→      } else {
+  1530→        setResultFlash('loss');
+  1531→        setTimeout(() => setResultFlash(null), 1500);
+  1532→      }
+  1533→    }
+  1534→
+  1535→    // Compute per-system stats from history
+  1536→    if (data.history && Array.isArray(data.history) && data.history.length > 0) {
+  1537→      const h = data.history as ApiHistoryEntry[];
+  1538→      const computeSys = (getWin: (e: ApiHistoryEntry) => boolean | undefined): SystemStats => {
+  1539→        const evaluated = h.filter(e => e.result === 'WIN' || e.result === 'MISS');
+  1540→        const total = evaluated.length;
+  1541→        const correct = evaluated.filter(e => {
+  1542→          const sysWin = getWin(e);
+  1543→          return sysWin !== undefined ? sysWin : e.isWin;
+  1544→        }).length;
+  1545→        let bestStreak = 0;
+  1546→        let current = 0;
+  1547→        for (const e of [...evaluated].reverse()) {
+  1548→          const sysWin = getWin(e);
+  1549→          const won = sysWin !== undefined ? sysWin : e.isWin;
+  1550→          if (won) { current++; bestStreak = Math.max(bestStreak, current); }
+  1551→          else { current = 0; }
+  1552→        }
+  1553→        const streak = current;
+  1554→        return { total, correct, streak, bestStreak };
+  1555→      };
+  1556→      setStats({
+  1557→        system1: computeSys(e => e.system1Win),
+  1558→        system2: computeSys(e => e.system2Win),
+  1559→        system3: computeSys(e => e.system3Win),
+  1560→        combined: computeSys(e => e.combinedWin),
+  1561→      });
+  1562→      const wins = h.filter(e => e.isWin).length;
+  1563→      const total = h.filter(e => e.result === 'WIN' || e.result === 'MISS').length;
+  1564→      setWinRate(total > 0 ? wins / total : 0);
+  1565→    }
+  1566→  }, []);
+  1567→
+  1568→
+  1569→  // Load settings, DB health, and engine state on mount
+  1570→  useEffect(() => {
+  1571→    const loadSettings = async () => {
+  1572→      try {
+  1573→        const res = await fetch('/api/roulette', {
+  1574→          method: 'POST',
+  1575→          headers: { 'Content-Type': 'application/json' },
+  1576→          body: JSON.stringify({ action: 'getSettings' }),
+  1577→        });
+  1578→        const data = await safeJson(res);
+  1579→        if (data.success && data.settings) {
+  1580→          setXgboostServerUrl(data.settings.xgboostServerUrl || '');
+  1581→          setXgboostEnabled(data.settings.xgboostEnabled || false);
+  1582→          if (data.xgboostStatus) setXgboostStatus(data.xgboostStatus);
+  1583→        }
+  1584→      } catch (err) {
+  1585→        console.error('Failed to load settings:', err);
+  1586→      }
+  1587→    };
+  1588→
+  1589→    const checkDbHealth = async () => {
+  1590→      try {
+  1591→        const res = await fetch('/api/roulette', {
+  1592→          method: 'POST',
+  1593→          headers: { 'Content-Type': 'application/json' },
+  1594→          body: JSON.stringify({ action: 'verifyDatabase' }),
+  1595→        });
+  1596→        const data = await safeJson(res);
+  1597→        if (data.success && data.health) {
+  1598→          setDbHealth(data.health);
+  1599→        }
+  1600→      } catch (err) {
+  1601→        console.error('DB health check failed:', err);
+  1602→      }
+  1603→    };
+  1604→
+  1605→    // BUG FIX: Load engine state on mount so UI isn't empty after page refresh.
+  1606→    const loadEngineState = async () => {
+  1607→      try {
+  1608→        const res = await fetch('/api/roulette', {
+  1609→          method: 'POST',
+  1610→          headers: { 'Content-Type': 'application/json' },
+  1611→          body: JSON.stringify({ action: 'getState', sessionId }),
+  1612→        });
+  1613→        const data = await safeJson(res);
+  1614→        if (data.spins || data.totalSpins > 0) {
+  1615→          applyApiState(data);
+  1616→        }
+  1617→      } catch (err) {
+  1618→        console.error('Failed to load engine state on mount:', err);
+  1619→      }
+  1620→    };
+  1621→
+  1622→    loadSettings();
+  1623→    checkDbHealth();
+  1624→    loadEngineState();
+  1625→    // Auto-load saved ranges + delete secrets so they persist across refresh
+  1626→    refreshSavedRanges();
+  1627→    refreshDeleteSecrets();
+  1628→  }, [sessionId, applyApiState, refreshSavedRanges, refreshDeleteSecrets]);
+  1629→
+  1630→  // ---- API Call ----
+  1631→  const apiCall = useCallback(async (body: Record<string, unknown>) => {
+  1632→    setLoading(true);
+  1633→    try {
+  1634→      const res = await fetch('/api/roulette', {
+  1635→        method: 'POST',
+  1636→        headers: { 'Content-Type': 'application/json' },
+  1637→        body: JSON.stringify({ ...body, sessionId }),
+  1638→      });
+  1639→      const data = await safeJson(res);
+  1640→      if (data.success || data.spins) {
+  1641→        // Update all state using shared helper
+  1642→        applyApiState(data);
+  1643→      }
+  1644→      return data;
+  1645→    } catch (err) {
+  1646→      console.error('API error:', err);
+  1647→      return null;
+  1648→    } finally {
+  1649→      setLoading(false);
+  1650→    }
+  1651→  }, [sessionId, applyApiState]);
+  1652→
+  1653→  // ---- Actions ----
+  1654→  const addSpin = useCallback((num: number) => {
+  1655→    setLastAddedNumber(num);
+  1656→    apiCall({ action: 'addSpin', number: num });
+  1657→  }, [apiCall]);
+  1658→
+  1659→  const addBulkSpins = useCallback(() => {
+  1660→    const nums = bulkInput.split(/[\n,\s]+/).map(s => parseInt(s.trim())).filter(n => !isNaN(n) && n >= 0 && n <= 36);
+  1661→    if (nums.length === 0) return;
+  1662→    // Start sequential auto-play with these numbers
+  1663→    setBulkAutoPlayQueue(nums);
+  1664→    setBulkAutoPlayProgress({ current: 0, total: nums.length });
+  1665→    setIsBulkAutoPlaying(true);
+  1666→    setIsBulkRunning(true);
+  1667→  }, [bulkInput]);
+  1668→
+  1669→  const undo = useCallback(() => {
+  1670→    apiCall({ action: 'undo' }).then(() => setPreviousResult(null));
+  1671→  }, [apiCall]);
+  1672→
+  1673→  const stopBulkAutoPlay = useCallback(() => {
+  1674→    setIsBulkAutoPlaying(false);
+  1675→    setIsBulkRunning(false);
+  1676→    setBulkAutoPlayQueue([]);
+  1677→    setBulkAutoPlayProgress({ current: 0, total: 0 });
+  1678→  }, []);
+  1679→
+  1680→  const clearAll = useCallback(() => {
+  1681→    // Stop auto play if running
+  1682→    autoPlayActiveRef.current = false;
+  1683→    setIsAutoPlaying(false);
+  1684→    // Stop bulk auto play if running
+  1685→    stopBulkAutoPlay();
+  1686→    apiCall({ action: 'clear' }).then(() => {
+  1687→      setSpins([]); setHistory([]); setPrediction(null);
+  1688→      setPreviousResult(null); setTotalSpins(0); setWinRate(0);
+  1689→      setScore(0); setLastAddedNumber(null); setMetaInfo(null); setBetAction('WAIT');
+  1690→      setColorDistribution({ low: 0, high: 0, green: 0 });
+  1691→      setFinalResult(null);
+  1692→      setFinalStats({ wins: 0, losses: 0, streak: 0, bestStreak: 0 });
+  1693→      setFinalPredictionColorHistory([]);
+  1694→      prevFinalPredictionRef.current = null;
+  1695→      lastScoredUniqueIdRef.current = null;
+  1696→      setRecentWinRate(0); setEntropyScore(1.585);
+  1697→      setSignalQuality(0.5); setAnomalyDetected(false);
+  1698→      setOscillationDetected(false); setChiSquareSignificant(false);
+  1699→      setBayesianEvidence(0); setMetaBestSystem('combined');
+  1700→      setLearningInsights(null);
+  1701→      setStats({
+  1702→        system1: { total: 0, correct: 0, streak: 0, bestStreak: 0 },
+  1703→        system2: { total: 0, correct: 0, streak: 0, bestStreak: 0 },
+  1704→        system3: { total: 0, correct: 0, streak: 0, bestStreak: 0 },
+  1705→        combined: { total: 0, correct: 0, streak: 0, bestStreak: 0 },
+  1706→      });
+  1707→    });
+  1708→  }, [apiCall]);
+  1709→
+  1710→  // ---- XGBoost Settings Actions ----
+  1711→  const testConnection = useCallback(async () => {
+  1712→    setTestingConnection(true);
+  1713→    try {
+  1714→      const res = await fetch('/api/roulette', {
+  1715→        method: 'POST',
+  1716→        headers: { 'Content-Type': 'application/json' },
+  1717→        body: JSON.stringify({ action: 'testXGBoostConnection' }),
+  1718→      });
+  1719→      const data = await safeJson(res);
+  1720→      setXgboostStatus(data.status || null);
+  1721→    } catch {
+  1722→      setXgboostStatus(null);
+  1723→    } finally {
+  1724→      setTestingConnection(false);
+  1725→    }
+  1726→  }, []);
+  1727→
+  1728→  const saveSettings = useCallback(async () => {
+  1729→    try {
+  1730→      const res = await fetch('/api/roulette', {
+  1731→        method: 'POST',
+  1732→        headers: { 'Content-Type': 'application/json' },
+  1733→        body: JSON.stringify({ action: 'saveSettings' }),
+  1734→      });
+  1735→      const data = await safeJson(res);
+  1736→      if (data.connectionStatus) setXgboostStatus(data.connectionStatus);
+  1737→    } catch (err) {
+  1738→      console.error('Save settings error:', err);
+  1739→    }
+  1740→  }, []);
+  1741→
+  1742→  const loadHistory = useCallback(async () => {
+  1743→    setLoadingHistory(true);
+  1744→    setLoadHistoryResult(null);
+  1745→    try {
+  1746→      const res = await fetch('/api/roulette', {
+  1747→        method: 'POST',
+  1748→        headers: { 'Content-Type': 'application/json' },
+  1749→        body: JSON.stringify({ action: 'loadHistory', sessionId }),
+  1750→      });
+  1751→      const data = await safeJson(res);
+  1752→      if (data.success) {
+  1753→        // BUG FIX: Apply ALL state updates from the API response, not just spinsLoaded/persistentStats
+  1754→        // This was the primary cause of "history shows differently after refresh"
+  1755→        applyApiState(data);
+  1756→        setLoadHistoryResult({ success: true, spinsLoaded: data.spinsLoaded ?? data.historicalSpinsLoaded ?? 0 });
+  1757→      } else {
+  1758→        setLoadHistoryResult({ success: false, error: data.error || 'Failed to load history' });
+  1759→      }
+  1760→    } catch (err) {
+  1761→      setLoadHistoryResult({ success: false, error: String(err) });
+  1762→    } finally {
+  1763→      setLoadingHistory(false);
+  1764→    }
+  1765→  }, [sessionId, applyApiState]);
+  1766→
+  1767→  // ===== Data Management: delete spins between two dates (inclusive) =====
+  1768→  // NEVER runs on refresh — only triggered explicitly by the user clicking
+  1769→  // the "Delete Data" button in the Settings tab. Reloads engine state after.
+  1770→  const handleDeleteDataByDateRange = useCallback(async () => {
+  1771→    if (!deleteStartDate || !deleteEndDate) {
+  1772→      setDeleteResult({ type: 'error', text: 'অনুগ্রহ করে শুরু ও শেষ তারিখ দুটোই দিন' });
+  1773→      return;
+  1774→    }
+  1775→    if (deleteStartDate > deleteEndDate) {
+  1776→      setDeleteResult({ type: 'error', text: 'শুরুর তারিখ শেষের তারিখের চেয়ে আগে হতে হবে' });
+  1777→      return;
+  1778→    }
+  1779→    setDeletingData(true);
+  1780→    setDeleteConfirmOpen(false);
+  1781→    setDeleteResult(null);
+  1782→    try {
+  1783→      const res = await fetch('/api/roulette', {
+  1784→        method: 'POST',
+  1785→        headers: { 'Content-Type': 'application/json' },
+  1786→        body: JSON.stringify({
+  1787→          action: 'deleteDataByDateRange',
+  1788→          sessionId,
+  1789→          startDate: deleteStartDate,
+  1790→          endDate: deleteEndDate,
+  1791→        }),
+  1792→      });
+  1793→      const data = await safeJson(res);
+  1794→      if (data.success) {
+  1795→        const d = data.deleted || {};
+  1796→        setDeleteResult({
+  1797→          type: 'success',
+  1798→          text: `✓ সফল! ${deleteStartDate} থেকে ${deleteEndDate} পর্যন্ত — ${d.spinsDeleted || 0} spin, ${d.predictionsDeleted || 0} prediction, ${d.predictionHistoryDeleted || 0} history, ${d.patternMemoryDeleted || 0} pattern, ${d.missPatternDeleted || 0} miss মুছে ফেলা হয়েছে।`,
+  1799→        });
+  1800→        // Apply refreshed engine state so the UI matches the reduced dataset
+  1801→        if (data.stats) applyApiState(data);
+  1802→        else loadHistory();
+  1803→      } else {
+  1804→        setDeleteResult({ type: 'error', text: `✗ ${data.error || 'মুছতে সমস্যা হয়েছে'}` });
+  1805→      }
+  1806→    } catch (err) {
+  1807→      setDeleteResult({ type: 'error', text: `✗ ${String(err)}` });
+  1808→    } finally {
+  1809→      setDeletingData(false);
+  1810→    }
+  1811→  }, [deleteStartDate, deleteEndDate, sessionId, applyApiState, loadHistory]);
+  1812→
+  1813→  // ===== Load the 100+ AI systems registry =====
+  1814→  const loadAISystems = useCallback(async () => {
+  1815→    setAiSystemsLoading(true);
+  1816→    try {
+  1817→      const res = await fetch('/api/roulette', {
+  1818→        method: 'POST',
+  1819→        headers: { 'Content-Type': 'application/json' },
+  1820→        body: JSON.stringify({ action: 'getAISystems', sessionId }),
+  1821→      });
+  1822→      const data = await safeJson(res);
+  1823→      if (data.success && Array.isArray(data.systems)) {
+  1824→        setAiSystems(data.systems as AISystemEntry[]);
+  1825→      }
+  1826→    } catch {
+  1827→      /* non-critical */
+  1828→    } finally {
+  1829→      setAiSystemsLoading(false);
+  1830→    }
+  1831→  }, [sessionId]);
+  1832→
+  1833→  const setupDatabase = useCallback(async () => {
+  1834→    setLoadingSetupDb(true);
+  1835→    setSetupDbResult(null);
+  1836→    try {
+  1837→      const res = await fetch('/api/roulette', {
+  1838→        method: 'POST',
+  1839→        headers: { 'Content-Type': 'application/json' },
+  1840→        body: JSON.stringify({ action: 'setupDatabase' }),
+  1841→      });
+  1842→      const data = await safeJson(res);
+  1843→      setSetupDbResult({
+  1844→        success: data.success,
+  1845→        message: data.message,
+  1846→        error: data.error,
+  1847→        missingTables: data.missingTables,
+  1848→        hint: data.hint,
+  1849→      });
+  1850→      // If setup was successful, auto-reload history
+  1851→      if (data.success && data.createdTables) {
+  1852→        setTimeout(() => loadHistory(), 500);
+  1853→      }
+  1854→    } catch (err) {
+  1855→      setSetupDbResult({ success: false, error: String(err) });
+  1856→    } finally {
+  1857→      setLoadingSetupDb(false);
+  1858→    }
+  1859→  }, [loadHistory]);
+  1860→
+  1861→  const runSimulation = useCallback(async (numSpins: number = 10000) => {
+  1862→    setSimulationRunning(true);
+  1863→    setSimulationResult(null);
+  1864→    try {
+  1865→      const res = await fetch('/api/roulette', {
+  1866→        method: 'POST',
+  1867→        headers: { 'Content-Type': 'application/json' },
+  1868→        body: JSON.stringify({ action: 'runSimulation', numSpins }),
+  1869→      });
+  1870→      const data = await safeJson(res);
+  1871→      if (data.success) {
+  1872→        setSimulationResult({ learningOn: data.learningOn, learningOff: data.learningOff });
+  1873→      }
+  1874→    } catch (err) {
+  1875→      console.error('Simulation error:', err);
+  1876→    } finally {
+  1877→      setSimulationRunning(false);
+  1878→    }
+  1879→  }, []);
+  1880→
+  1881→  const fetchAdaptiveMetrics = useCallback(async () => {
+  1882→    try {
+  1883→      const res = await fetch('/api/roulette', {
+  1884→        method: 'POST',
+  1885→        headers: { 'Content-Type': 'application/json' },
+  1886→        body: JSON.stringify({ action: 'getAdaptiveMetrics', sessionId }),
+  1887→      });
+  1888→      const data = await safeJson(res);
+  1889→      if (data.success) {
+  1890→        setAdaptiveMetrics(data.metrics);
+  1891→      }
+  1892→    } catch (err) {
+  1893→      console.error('Adaptive metrics error:', err);
+  1894→    }
+  1895→  }, [sessionId]);
+  1896→
+  1897→  const trainXGBoost = useCallback(async () => {
+  1898→    setXgboostTraining(true);
+  1899→    setXgboostTrainResult(null);
+  1900→    try {
+  1901→      const res = await fetch('/api/roulette', {
+  1902→        method: 'POST',
+  1903→        headers: { 'Content-Type': 'application/json' },
+  1904→        body: JSON.stringify({ action: 'trainXGBoost', trainingSpins: trainingSpinCount }),
+  1905→      });
+  1906→      const data = await safeJson(res);
+  1907→      setXgboostTrainResult(data);
+  1908→      // Refresh status after training
+  1909→      if (data.success) {
+  1910→        const statusRes = await fetch('/api/roulette', {
+  1911→          method: 'POST',
+  1912→          headers: { 'Content-Type': 'application/json' },
+  1913→          body: JSON.stringify({ action: 'testXGBoostConnection' }),
+  1914→        });
+  1915→        const statusData = await statusRes.json();
+  1916→        if (statusData.status) setXgboostStatus(statusData.status);
+  1917→      }
+  1918→    } catch (err) {
+  1919→      setXgboostTrainResult({ success: false, error: String(err) });
+  1920→    } finally {
+  1921→      setXgboostTraining(false);
+  1922→    }
+  1923→  }, [trainingSpinCount]);
+  1924→
+  1925→  // ---- Auto Play (Sequential — one at a time, wait for each to complete) ----
+  1926→  const autoPlayActiveRef = useRef(false);
+  1927→  const autoPlayDelayRef = useRef(autoPlayDelay);
+  1928→  autoPlayDelayRef.current = autoPlayDelay;
+  1929→  // Counter to trigger re-renders for the auto-play loop
+  1930→  const [autoPlayTick, setAutoPlayTick] = useState(0);
+  1931→
+  1932→  const toggleAutoPlay = useCallback(() => {
+  1933→    if (isAutoPlaying) {
+  1934→      autoPlayActiveRef.current = false;
+  1935→      setIsAutoPlaying(false);
+  1936→    } else {
+  1937→      autoPlayActiveRef.current = true;
+  1938→      setIsAutoPlaying(true);
+  1939→      setAutoPlayTick(1); // kick-start the loop
+  1940→    }
+  1941→  }, [isAutoPlaying]);
+  1942→
+  1943→  // Sequential auto-play loop: fires one spin, waits for API to return, then schedules next
+  1944→  useEffect(() => {
+  1945→    if (!isAutoPlaying || !autoPlayActiveRef.current) return;
+  1946→
+  1947→    const timeout = setTimeout(() => {
+  1948→      if (!autoPlayActiveRef.current) return;
+  1949→      const randomNum = Math.floor(Math.random() * 37);
+  1950→      // Sequential: wait for apiCall to resolve before scheduling next
+  1951→      apiCall({ action: 'addSpin', number: randomNum }).finally(() => {
+  1952→        // Schedule next only if auto-play is still active
+  1953→        if (autoPlayActiveRef.current) {
+  1954→          setAutoPlayTick(prev => prev + 1); // trigger re-render to schedule next
+  1955→        }
+  1956→      });
+  1957→    }, autoPlayDelay * 1000);
+  1958→
+  1959→    return () => clearTimeout(timeout);
+  1960→  }, [isAutoPlaying, autoPlayDelay, autoPlayTick, apiCall]);
+  1961→
+  1962→  // ---- Bulk Auto Play Sequential ----
+  1963→  useEffect(() => {
+  1964→    if (!isBulkAutoPlaying || !isBulkRunning || bulkAutoPlayQueue.length === 0) return;
+  1965→
+  1966→    const timeout = setTimeout(() => {
+  1967→      const nextNum = bulkAutoPlayQueue[0];
+  1968→      apiCall({ action: 'addSpin', number: nextNum }).finally(() => {
+  1969→        setBulkAutoPlayQueue(prev => prev.slice(1));
+  1970→        setBulkAutoPlayProgress(prev => ({ ...prev, current: prev.current + 1 }));
+  1971→      });
+  1972→    }, bulkDelay * 1000);
+  1973→
+  1974→    return () => clearTimeout(timeout);
+  1975→  }, [isBulkAutoPlaying, isBulkRunning, bulkAutoPlayQueue, bulkDelay, apiCall]);
+  1976→
+  1977→  // Stop bulk auto-play when queue is empty
+  1978→  useEffect(() => {
+  1979→    if (isBulkAutoPlaying && bulkAutoPlayQueue.length === 0) {
+  1980→      setIsBulkAutoPlaying(false);
+  1981→      setIsBulkRunning(false);
+  1982→      setBulkInput(''); // Clear bulk input after all spins are added
+  1983→    }
+  1984→  }, [isBulkAutoPlaying, bulkAutoPlayQueue]);
+  1985→
+  1986→  // ---- Feature Tracking ----
+  1987→  // Update feature tracking when stats change
+  1988→  useEffect(() => {
+  1989→    if (totalSpins > 0) {
+  1990→      setFeatureTracking(prev => ({
+  1991→        autoTrainCount: totalSpins, // Auto-trains on every spin
+  1992→        learningCount: totalSpins, // All 22 systems learn from each spin
+  1993→        missLearningCount: stats.combined.total - stats.combined.correct, // Tracks misses
+  1994→        missAvoidCount: learningInsights?.preventionRules.length ?? prev.missAvoidCount,
+  1995→        confidenceCalibrations: totalSpins >= 5 ? totalSpins : prev.confidenceCalibrations,
+  1996→        decayMemoryCount: totalSpins, // Decay runs on every spin
+  1997→        anomalyDetections: anomalyDetected ? prev.anomalyDetections + 1 : prev.anomalyDetections,
+  1998→      }));
+  1999→    }
+  2000→  }, [totalSpins, anomalyDetected, stats.combined.total, stats.combined.correct, learningInsights?.preventionRules.length]);
+
+[showing lines 1-2000 of 5606; use offset=2001 with limit to continue reading]

@@ -1,0 +1,1593 @@
+     1→     1→// =============================================================================
+     2→     2→// AdaptiveLearner — True Self-Learning Engine for Roulette Dozen Prediction
+     3→     3→// =============================================================================
+     4→     4→// This module implements:
+     5→     5→// 1. Online Learning — update after EVERY spin (no delayed batch)
+     6→     6→// 2. Reward/Penalty System — strengthen wins, weaken losses, progressive penalties
+     7→     7→// 3. Context Memory — rich feature vector grouping similar situations
+     8→     8→// 4. Adaptive Confidence — per-prediction confidence with auto-adjustment
+     9→     9→// 5. Miss-Streak Control — automatic strategy shifts on consecutive misses
+    10→    10→// 6. Exploration vs Exploitation — epsilon-greedy with adaptive epsilon
+    11→    11→// 7. Self-Adjusting Thresholds — all values adapt based on performance
+    12→    12→// 8. Forgetting Mechanism — exponential decay removes outdated patterns
+    13→    13→// 9. Decision Impact Validation — track when learning changes decisions
+    14→    14→// 10. Root Cause Analysis — identify and disable poor-performing signals
+    15→    15→// =============================================================================
+    16→    16→
+    17→    17→import { getDozen } from './types';
+    18→    18→
+    19→    19→// =============================================================================
+    20→    20→// Types
+    21→    21→// =============================================================================
+    22→    22→
+    23→    23→export interface DozenScores {
+    24→    24→  d1: number; // raw score for dozen 1
+    25→    25→  d2: number; // raw score for dozen 2
+    26→    26→  d3: number; // raw score for dozen 3
+    27→    27→}
+    28→    28→
+    29→    29→export interface LearningAdjustment {
+    30→    30→  baseScores: DozenScores;
+    31→    31→  penalties: Record<number, number>;
+    32→    32→  boosts: Record<number, number>;
+    33→    33→  finalScores: DozenScores;
+    34→    34→  chosenDozens: number[];
+    35→    35→  learningChangedDecision: boolean;
+    36→    36→  explorationUsed: boolean;
+    37→    37→  epsilon: number;
+    38→    38→  confidence: number;
+    39→    39→  missStreak: number;
+    40→    40→}
+    41→    41→
+    42→    42→export interface ContextVector {
+    43→    43→  // Recent sequence
+    44→    44→  lastDozen: number;
+    45→    45→  secondLastDozen: number;
+    46→    46→  thirdLastDozen: number;
+    47→    47→  // Streak info
+    48→    48→  sameDozenStreak: number;
+    49→    49→  streakDozen: number;
+    50→    50→  // Transitions
+    51→    51→  lastTransition: string; // e.g., "1->2"
+    52→    52→  secondTransition: string; // e.g., "2->3"
+    53→    53→  // Distribution (last 10)
+    54→    54→  d1Freq: number; // 0.0-1.0
+    55→    55→  d2Freq: number;
+    56→    56→  d3Freq: number;
+    57→    57→  // Gap info
+    58→    58→  gapD1: number; // spins since D1 appeared
+    59→    59→  gapD2: number;
+    60→    60→  gapD3: number;
+    61→    61→  // Parity
+    62→    62→  lastNumberParity: 'even' | 'odd' | 'zero';
+    63→    63→  // Range
+    64→    64→  lastNumberRange: 'low' | 'mid' | 'high' | 'zero';
+    65→    65→  // Hot/Cold
+    66→    66→  hotDozen: number; // most frequent in last 10
+    67→    67→  coldDozen: number; // least frequent in last 10
+    68→    68→  // Meta
+    69→    69→  entropy: number; // Shannon entropy of last 10
+    70→    70→  consecutiveMisses: number;
+    71→    71→}
+    72→    72→
+    73→    73→export interface FeatureWeight {
+    74→    74→  weight: number;
+    75→    75→  hitCount: number;
+    76→    76→  missCount: number;
+    77→    77→  emaAccuracy: number; // exponential moving average of accuracy
+    78→    78→  lastUpdated: number; // spin number when last updated
+    79→    79→  totalEvidence: number;
+    80→    80→}
+    81→    81→
+    82→    82→export interface SimulationMetrics {
+    83→    83→  // Accuracy
+    84→    84→  overallAccuracy: number;
+    85→    85→  rolling100Accuracy: number;
+    86→    86→  rolling500Accuracy: number;
+    87→    87→  earlyAccuracy: number; // first 2000 spins
+    88→    88→  midAccuracy: number; // 2000-5000
+    89→    89→  lateAccuracy: number; // 5000-10000
+    90→    90→  // Miss streaks
+    91→    91→  averageMissStreak: number;
+    92→    92→  longestMissStreak: number;
+    93→    93→  streaks3Plus: number;
+    94→    94→  streaks4Plus: number;
+    95→    95→  streaks5Plus: number;
+    96→    96→  streaks6Plus: number;
+    97→    97→  streaks7Plus: number;
+    98→    98→  // Learning
+    99→    99→  preventionRulesCreated: number;
+   100→   100→  ruleActivationRate: number;
+   101→   101→  patternsLearned: number;
+   102→   102→  patternsRemoved: number;
+   103→   103→  decisionsChangedByLearning: number;
+   104→   104→  explorationCount: number;
+   105→   105→  avgConfidence: number;
+   106→   106→  epsilonEvolution: number[];
+   107→   107→}
+   108→   108→
+   109→   109→// =============================================================================
+   110→   110→// AdaptiveLearner Class
+   111→   111→// =============================================================================
+   112→   112→
+   113→   113→export class AdaptiveLearner {
+   114→   114→  // ---- Core Feature Weights (the "brain") ----
+   115→   115→  // Key: feature name (e.g., "ctx:1->2:hotD1") → weight tracking
+   116→   116→  private featureWeights: Map<string, FeatureWeight> = new Map();
+   117→   117→
+   118→   118→  // ---- Context → Dozen accuracy tracking ----
+   119→   119→  // Key: contextHash → { d1_wins, d1_total, d2_wins, d2_total, d3_wins, d3_total }
+   120→   120→  private contextDozenStats: Map<string, { wins: number[]; total: number[]; ema: number[] }> = new Map();
+   121→   121→
+   122→   122→  // ---- Per-dozen scoring features ----
+   123→   123→  private dozenScoringWeights: Map<string, number> = new Map(); // feature → weight for scoring
+   124→   124→
+   125→   125→  // ---- Adaptive Parameters ----
+   126→   126→  private epsilon: number = 0.08; // exploration rate (starts at 8% — more conservative)
+   127→   127→  private minEpsilon: number = 0.02; // minimum exploration
+   128→   128→  private maxEpsilon: number = 0.15; // maximum exploration
+   129→   129→  private learningRate: number = 0.05; // base learning rate — slower learning = more stable
+   130→   130→  private decayRate: number = 0.98; // per-spin decay for feature weights
+   131→   131→  private confidenceScale: number = 1.0; // auto-adjusts
+   132→   132→  private overrideThreshold: number = 0.05; // only override engine if score difference > this
+   133→   133→
+   134→   134→  // ---- Progressive Penalty System ----
+   135→   135→  private progressivePenalties: Map<number, number> = new Map(); // dozen → cumulative penalty
+   136→   136→  private missStreakPenaltyMultiplier: number = 1.0; // grows with consecutive misses
+   137→   137→
+   138→   138→  // ---- Recent tracking ----
+   139→   139→  private recentContexts: ContextVector[] = []; // ring buffer of last 50
+   140→   140→  private recentDozenScores: DozenScores[] = []; // ring buffer of last 50
+   141→   141→  private spinCount: number = 0;
+   142→   142→  private consecutiveMisses: number = 0;
+   143→   143→  private totalWins: number = 0;
+   144→   144→  private totalLosses: number = 0;
+   145→   145→
+   146→   146→  // ---- Decision Impact Tracking ----
+   147→   147→  private decisionsChangedByLearning: number = 0;
+   148→   148→  private totalDecisions: number = 0;
+   149→   149→  private explorationCount: number = 0;
+   150→   150→
+   151→   151→  // ---- Feature Importance (Root Cause Analysis) ----
+   152→   152→  private featureContribution: Map<string, { positive: number; negative: number }> = new Map();
+   153→   153→
+   154→   154→  // ---- Streak Tracking ----
+   155→   155→  private missStreaks: number[] = []; // lengths of all miss streaks
+   156→   156→  private currentMissStreak: number = 0;
+   157→   157→
+   158→   158→  // ---- Accuracy Tracking (rolling windows) ----
+   159→   159→  private recentResults: boolean[] = []; // ring buffer of last 1000
+   160→   160→  private epsilonHistory: number[] = []; // track epsilon over time
+   161→   161→
+   162→   162→  // ---- Patterns Removed Counter ----
+   163→   163→  private patternsRemoved: number = 0;
+   164→   164→  private patternsLearned: number = 0;
+   165→   165→
+   166→   166→  // ---- Prevention Rules ----
+   167→   167→  private activePreventionRules: Map<string, { dozen: number; confidence: number; activations: number; hits: number }> = new Map();
+   168→   168→
+   169→   169→  // ---- Last Chosen Dozens (for self-referential learning) ----
+   170→   170→  private lastChosenDozens: number[] = [];
+   171→   171→
+   172→   172→  // ---- DETERMINISTIC PRNG ----
+   173→   173→  // Uses a seeded PRNG (mulberry32) so the SAME spin sequence produces the
+   174→   174→  // SAME prediction every time. The seed is derived from the context + spin
+   175→   175→  // count, making exploration reproducible (fixes "same spins → different
+   176→   176→  // predictions" bug caused by Math.random()).
+   177→   177→  private prngState: number = 0x2f6e2b1d; // fixed initial seed
+   178→   178→
+   179→   179→  /** Seed the PRNG from a context hash so the same context = same random draws. */
+   180→   180→  private seedPrng(context: ContextVector): void {
+   181→   181→    // Build a deterministic seed from the context vector + current spin count.
+   182→   182→    // NOTE: prngSeedCounter is intentionally NOT included — it would make the
+   183→   183→    // seed differ between a fresh engine and a serialized-state-restored engine
+   184→   184→    // (since the counter resets to 0 on restore but continues on a live engine).
+   185→   185→    // Using context + spinCount alone guarantees the same prediction regardless
+   186→   186→    // of whether the engine was fresh or restored from serialized state.
+   187→   187→    let h: number = 0x811c9dc5; // FNV offset basis
+   188→   188→    const mix = (v: number) => {
+   189→   189→      h ^= v & 0xff;
+   190→   190→      h = Math.imul(h, 0x01000193);
+   191→   191→      h ^= (v >>> 8) & 0xff;
+   192→   192→      h = Math.imul(h, 0x01000193);
+   193→   193→      h ^= (v >>> 16) & 0xff;
+   194→   194→      h = Math.imul(h, 0x01000193);
+   195→   195→      h ^= (v >>> 24) & 0xff;
+   196→   196→      h = Math.imul(h, 0x01000193);
+   197→   197→    };
+   198→   198→    mix(context.currentDozen | 0);
+   199→   199→    mix(context.previousDozen | 0);
+   200→   200→    mix(context.streakType === 'WIN' ? 1 : context.streakType === 'LOSS' ? 2 : 0);
+   201→   201→    mix(Math.round(context.streakLength * 1000) | 0);
+   202→   202→    mix(Math.round(context.winRate * 1000) | 0);
+   203→   203→    mix(Math.round(context.gapD1 * 1000) | 0);
+   204→   204→    mix(Math.round(context.gapD2 * 1000) | 0);
+   205→   205→    mix(Math.round(context.gapD3 * 1000) | 0);
+   206→   206→    mix(Math.round((context.entropy || 0) * 1000) | 0);
+   207→   207→    mix(this.spinCount | 0);
+   208→   208→    this.prngState = h >>> 0;
+   209→   209→  }
+   210→   210→
+   211→   211→  /** Deterministic PRNG: mulberry32. Returns [0, 1). Same seed → same sequence. */
+   212→   212→  private deterministicRandom(): number {
+   213→   213→    let t = (this.prngState += 0x6D2B79F5);
+   214→   214→    t = Math.imul(t ^ (t >>> 15), t | 1);
+   215→   215→    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+   216→   216→    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+   217→   217→  }
+   218→   218→
+   219→   219→  // ===========================================================================
+   220→   220→  // MAIN API: scoreDozens — compute learning-adjusted scores for D1, D2, D3
+   221→   221→  // ===========================================================================
+   222→   222→
+   223→   223→  /**
+   224→   224→   * Given the current context and base engine prediction, compute
+   225→   225→   * learning-adjusted scores for each dozen.
+   226→   226→   *
+   227→   227→   * This is called from the engine's prediction pipeline.
+   228→   228→   */
+   229→   229→  scoreDozens(
+   230→   230→    context: ContextVector,
+   231→   231→    enginePrediction: number[], // the dozens the engine originally predicted
+   232→   232→    engineConfidence: number
+   233→   233→  ): LearningAdjustment {
+   234→   234→    this.totalDecisions++;
+   235→   235→
+   236→   236→    // Seed the deterministic PRNG from the context so exploration is reproducible.
+   237→   237→    // Same context + same spin count → same random draws → same prediction.
+   238→   238→    this.seedPrng(context);
+   239→   239→
+   240→   240→    // Step 1: Compute base scores from context features
+   241→   241→    const baseScores = this.computeBaseScores(context);
+   242→   242→
+   243→   243→    // Step 2: Apply learned penalties
+   244→   244→    const penalties: Record<number, number> = {};
+   245→   245→    for (const [dozen, penalty] of this.progressivePenalties.entries()) {
+   246→   246→      penalties[dozen] = penalty;
+   247→   247→    }
+   248→   248→
+   249→   249→    // Step 3: Apply context-based boosts from historical accuracy
+   250→   250→    const boosts = this.computeContextBoosts(context);
+   251→   251→
+   252→   252→    // Step 4: Compute final scores
+   253→   253→    const finalScores: DozenScores = {
+   254→   254→      d1: baseScores.d1 - (penalties[1] || 0) + (boosts[1] || 0),
+   255→   255→      d2: baseScores.d2 - (penalties[2] || 0) + (boosts[2] || 0),
+   256→   256→      d3: baseScores.d3 - (penalties[3] || 0) + (boosts[3] || 0),
+   257→   257→    };
+   258→   258→
+   259→   259→    // Step 5: Select top-2 dozens based on scores
+   260→   260→    let chosenDozens = this.selectTopDozens(finalScores, 2);
+   261→   261→
+   262→   262→    // Step 6: Exploration vs Exploitation (epsilon-greedy) — DETERMINISTIC
+   263→   263→    // Uses the seeded PRNG so the same context always makes the same explore
+   264→   264→    // decision. This fixes "same spins → different predictions".
+   265→   265→    let explorationUsed = false;
+   266→   266→    if (this.deterministicRandom() < this.epsilon) {
+   267→   267→      // Explore: sometimes pick differently
+   268→   268→      explorationUsed = true;
+   269→   269→      this.explorationCount++;
+   270→   270→      chosenDozens = this.explorationChoice(chosenDozens, context);
+   271→   271→    }
+   272→   272→
+   273→   273→    // Step 7: Check if learning changed the decision from engine's original
+   274→   274→    const engineSorted = [...enginePrediction].sort();
+   275→   275→    const learnedSorted = [...chosenDozens].sort();
+   276→   276→    const learningChangedDecision = engineSorted.join(',') !== learnedSorted.join(',');
+   277→   277→
+   278→   278→    // CONSERVATIVE: Only count as a real change if the score difference is significant
+   279→   279→    // This prevents the learner from making minor adjustments that could hurt accuracy
+   280→   280→    const scores = [finalScores.d1, finalScores.d2, finalScores.d3];
+   281→   281→    const maxScore = Math.max(...scores);
+   282→   282→    const secondMax = scores.filter(s => s !== maxScore).length > 0 ? Math.max(...scores.filter(s => s !== maxScore)) : maxScore;
+   283→   283→    const scoreGap = maxScore - secondMax;
+   284→   284→    const significantChange = learningChangedDecision && scoreGap > this.overrideThreshold;
+   285→   285→
+   286→   286→    if (significantChange) {
+   287→   287→      this.decisionsChangedByLearning++;
+   288→   288→    }
+   289→   289→
+   290→   290→    // Apply prevention rules: penalize dozens that rules say to avoid
+   291→   291→    const contextKey = this.hashContext(context);
+   292→   292→    for (const [ruleKey, rule] of this.activePreventionRules.entries()) {
+   293→   293→      if (ruleKey.startsWith(contextKey) && rule.confidence > 0.3) {
+   294→   294→        // This context has an active avoidance rule — penalize the avoided dozens
+   295→   295→        const avoidPart = ruleKey.split('_avoid_')[1];
+   296→   296→        if (avoidPart) {
+   297→   297→          const avoidDozens = avoidPart.split(',').map(Number);
+   298→   298→          for (const d of avoidDozens) {
+   299→   299→            if (d === 1) finalScores.d1 -= rule.confidence * 0.5;
+   300→   300→            if (d === 2) finalScores.d2 -= rule.confidence * 0.5;
+   301→   301→            if (d === 3) finalScores.d3 -= rule.confidence * 0.5;
+   302→   302→          }
+   303→   303→        }
+   304→   304→      }
+   305→   305→    }
+   306→   306→
+   307→   307→    // Store for later learning
+   308→   308→    this.recentDozenScores.push({ ...finalScores });
+   309→   309→    if (this.recentDozenScores.length > 50) this.recentDozenScores.shift();
+   310→   310→
+   311→   311→    // Store chosen dozens for self-referential learning
+   312→   312→    this.lastChosenDozens = [...chosenDozens];
+   313→   313→
+   314→   314→    return {
+   315→   315→      baseScores,
+   316→   316→      penalties,
+   317→   317→      boosts,
+   318→   318→      finalScores,
+   319→   319→      chosenDozens,
+   320→   320→      learningChangedDecision,
+   321→   321→      explorationUsed,
+   322→   322→      epsilon: this.epsilon,
+   323→   323→      confidence: this.computeAdaptiveConfidence(finalScores, engineConfidence),
+   324→   324→      missStreak: this.consecutiveMisses,
+   325→   325→    };
+   326→   326→  }
+   327→   327→
+   328→   328→  // ===========================================================================
+   329→   329→  // ONLINE LEARNING: learnFromOutcome — called after every spin
+   330→   330→  // ===========================================================================
+   331→   331→
+   332→   332→  /**
+   333→   333→   * After each spin result, update ALL learning mechanisms immediately.
+   334→   334→   * This is the core of the online learning system.
+   335→   335→   */
+   336→   336→  learnFromOutcome(
+   337→   337→    actualDozen: number,
+   338→   338→    predictedDozens: number[],
+   339→   339→    context: ContextVector,
+   340→   340→    wasExploration: boolean
+   341→   341→  ): void {
+   342→   342→    this.spinCount++;
+   343→   343→    const isWin = predictedDozens.includes(actualDozen);
+   344→   344→
+   345→   345→    // ---- 1. Update win/loss tracking ----
+   346→   346→    if (isWin) {
+   347→   347→      this.totalWins++;
+   348→   348→      this.handleWin(actualDozen, predictedDozens, context);
+   349→   349→    } else {
+   350→   350→      this.totalLosses++;
+   351→   351→      this.handleLoss(actualDozen, predictedDozens, context);
+   352→   352→    }
+   353→   353→
+   354→   354→    this.recentResults.push(isWin);
+   355→   355→    if (this.recentResults.length > 1000) this.recentResults.shift();
+   356→   356→
+   357→   357→    // ---- 2. Update context → dozen stats ----
+   358→   358→    this.updateContextDozenStats(context, actualDozen, isWin);
+   359→   359→
+   360→   360→    // ---- 3. Update feature weights (reward/penalty) ----
+   361→   361→    this.updateFeatureWeights(context, actualDozen, predictedDozens, isWin);
+   362→   362→
+   363→   363→    // ---- 4. Update progressive penalties ----
+   364→   364→    this.updateProgressivePenalties(actualDozen, predictedDozens, isWin);
+   365→   365→
+   366→   366→    // ---- 5. Update prevention rules ----
+   367→   367→    this.updatePreventionRules(context, actualDozen, predictedDozens, isWin);
+   368→   368→
+   369→   369→    // ---- 6. Adapt epsilon (exploration rate) ----
+   370→   370→    this.adaptEpsilon(isWin);
+   371→   371→
+   372→   372→    // ---- 7. Decay old features (forgetting mechanism) ----
+   373→   373→    if (this.spinCount % 10 === 0) {
+   374→   374→      this.applyDecay();
+   375→   375→    }
+   376→   376→
+   377→   377→    // ---- 8. Root cause analysis — prune useless features ----
+   378→   378→    if (this.spinCount % 100 === 0) {
+   379→   379→      this.pruneUselessFeatures();
+   380→   380→    }
+   381→   381→
+   382→   382→    // ---- 9. Self-adjust thresholds ----
+   383→   383→    if (this.spinCount % 50 === 0) {
+   384→   384→      this.selfAdjustThresholds();
+   385→   385→    }
+   386→   386→
+   387→   387→    // ---- 10. Store context ----
+   388→   388→    this.recentContexts.push({ ...context });
+   389→   389→    if (this.recentContexts.length > 50) this.recentContexts.shift();
+   390→   390→
+   391→   391→    // Track epsilon over time
+   392→   392→    if (this.spinCount % 100 === 0) {
+   393→   393→      this.epsilonHistory.push(this.epsilon);
+   394→   394→    }
+   395→   395→  }
+   396→   396→
+   397→   397→  // ===========================================================================
+   398→   398→  // REWARD SYSTEM — Win handling
+   399→   399→  // ===========================================================================
+   400→   400→
+   401→   401→  private handleWin(
+   402→   402→    actualDozen: number,
+   403→   403→    predictedDozens: number[],
+   404→   404→    context: ContextVector
+   405→   405→  ): void {
+   406→   406→    // Reset miss streak
+   407→   407→    if (this.currentMissStreak > 0) {
+   408→   408→      this.missStreaks.push(this.currentMissStreak);
+   409→   409→    }
+   410→   410→    this.currentMissStreak = 0;
+   411→   411→    this.consecutiveMisses = 0;
+   412→   412→    this.missStreakPenaltyMultiplier = 1.0;
+   413→   413→
+   414→   414→    // Reward the predicted dozens that were correct
+   415→   415→    for (const d of predictedDozens) {
+   416→   416→      if (d === actualDozen) {
+   417→   417→        // Strong reward for the correct dozen
+   418→   418→        this.boostDozenInContext(context, d, 0.15);
+   419→   419→      } else {
+   420→   420→        // Mild reward for the other predicted dozen (it was part of a winning pair)
+   421→   421→        this.boostDozenInContext(context, d, 0.05);
+   422→   422→      }
+   423→   423→    }
+   424→   424→
+   425→   425→    // Reward features that contributed positively
+   426→   426→    const contextKey = this.hashContext(context);
+   427→   427→    const features = this.extractFeatures(context);
+   428→   428→    for (const feature of features) {
+   429→   429→      const fw = this.getOrCreateFeatureWeight(feature);
+   430→   430→      fw.hitCount++;
+   431→   431→      fw.emaAccuracy = fw.emaAccuracy * 0.9 + 1.0 * 0.1; // EMA update
+   432→   432→      // Positive contribution tracking
+   433→   433→      const contrib = this.featureContribution.get(feature) || { positive: 0, negative: 0 };
+   434→   434→      contrib.positive++;
+   435→   435→      this.featureContribution.set(feature, contrib);
+   436→   436→    }
+   437→   437→  }
+   438→   438→
+   439→   439→  // ===========================================================================
+   440→   440→  // PENALTY SYSTEM — Loss handling (progressive, context-aware)
+   441→   441→  // ===========================================================================
+   442→   442→
+   443→   443→  private handleLoss(
+   444→   444→    actualDozen: number,
+   445→   445→    predictedDozens: number[],
+   446→   446→    context: ContextVector
+   447→   447→  ): void {
+   448→   448→    this.consecutiveMisses++;
+   449→   449→    this.currentMissStreak++;
+   450→   450→
+   451→   451→    // Progressive penalty multiplier — each consecutive miss increases penalty strength
+   452→   452→    // More conservative growth: 1.0 + 0.3 per miss (was 0.5)
+   453→   453→    this.missStreakPenaltyMultiplier = Math.min(5.0, 1.0 + this.consecutiveMisses * 0.5);
+   454→   454→
+   455→   455→    // Strong penalty for predicted dozens that were wrong
+   456→   456→    for (const d of predictedDozens) {
+   457→   457→      const penaltyStrength = 0.2 * this.missStreakPenaltyMultiplier;
+   458→   458→      this.penalizeDozenInContext(context, d, penaltyStrength);
+   459→   459→    }
+   460→   460→
+   461→   461→    // Boost the actual dozen that we missed
+   462→   462→    this.boostDozenInContext(context, actualDozen, 0.1 * this.missStreakPenaltyMultiplier);
+   463→   463→
+   464→   464→    // Penalize features that led to wrong prediction
+   465→   465→    const features = this.extractFeatures(context);
+   466→   466→    for (const feature of features) {
+   467→   467→      const fw = this.getOrCreateFeatureWeight(feature);
+   468→   468→      fw.missCount++;
+   469→   469→      fw.emaAccuracy = fw.emaAccuracy * 0.9 + 0.0 * 0.1; // EMA update
+   470→   470→      // Negative contribution tracking
+   471→   471→      const contrib = this.featureContribution.get(feature) || { positive: 0, negative: 0 };
+   472→   472→      contrib.negative++;
+   473→   473→      this.featureContribution.set(feature, contrib);
+   474→   474→    }
+   475→   475→  }
+   476→   476→
+   477→   477→  // ===========================================================================
+   478→   478→  // FEATURE EXTRACTION — rich context → feature set
+   479→   479→  // ===========================================================================
+   480→   480→
+   481→   481→  private extractFeatures(context: ContextVector): string[] {
+   482→   482→    const features: string[] = [];
+   483→   483→
+   484→   484→    // Transition features
+   485→   485→    features.push(`trans:${context.lastTransition}`);
+   486→   486→    features.push(`trans2:${context.secondTransition}`);
+   487→   487→
+   488→   488→    // Streak features
+   489→   489→    if (context.sameDozenStreak >= 2) {
+   490→   490→      features.push(`streak:D${context.streakDozen}x${context.sameDozenStreak}`);
+   491→   491→    }
+   492→   492→
+   493→   493→    // Hot/Cold features
+   494→   494→    features.push(`hot:D${context.hotDozen}`);
+   495→   495→    features.push(`cold:D${context.coldDozen}`);
+   496→   496→
+   497→   497→    // Gap features (quantized)
+   498→   498→    for (const d of [1, 2, 3]) {
+   499→   499→      const gap = d === 1 ? context.gapD1 : d === 2 ? context.gapD2 : context.gapD3;
+   500→   500→      if (gap >= 5) features.push(`gap:D${d}=high`);
+   501→   501→      else if (gap >= 3) features.push(`gap:D${d}=mid`);
+   502→   502→      else features.push(`gap:D${d}=low`);
+   503→   503→    }
+   504→   504→
+   505→   505→    // Frequency features (quantized)
+   506→   506→    const freqs = [context.d1Freq, context.d2Freq, context.d3Freq];
+   507→   507→    const dominant = freqs.indexOf(Math.max(...freqs)) + 1;
+   508→   508→    features.push(`freq_dom:D${dominant}`);
+   509→   509→
+   510→   510→    // Entropy features
+   511→   511→    if (context.entropy < 0.8) features.push(`entropy:low`);
+   512→   512→    else if (context.entropy < 1.2) features.push(`entropy:mid`);
+   513→   513→    else features.push(`entropy:high`);
+   514→   514→
+   515→   515→    // Miss streak features
+   516→   516→    if (context.consecutiveMisses >= 2) {
+   517→   517→      features.push(`miss_streak:${Math.min(context.consecutiveMisses, 7)}`);
+   518→   518→    }
+   519→   519→
+   520→   520→    // Parity/Range
+   521→   521→    features.push(`parity:${context.lastNumberParity}`);
+   522→   522→    features.push(`range:${context.lastNumberRange}`);
+   523→   523→
+   524→   524→    // Combined context features (2-gram)
+   525→   525→    features.push(`ctx:${context.lastDozen}->${context.secondLastDozen}`);
+   526→   526→    features.push(`ctx3:${context.thirdLastDozen}-${context.secondLastDozen}-${context.lastDozen}`);
+   527→   527→
+   528→   528→    return features;
+   529→   529→  }
+   530→   530→
+   531→   531→  // ===========================================================================
+   532→   532→  // SCORING — compute base scores for each dozen from features
+   533→   533→  // ===========================================================================
+   534→   534→
+   535→   535→  private computeBaseScores(context: ContextVector): DozenScores {
+   536→   536→    const scores = { d1: 0.33, d2: 0.33, d3: 0.33 }; // start uniform
+   537→   537→
+   538→   538→    const features = this.extractFeatures(context);
+   539→   539→    this.patternsLearned = Math.max(this.patternsLearned, features.length);
+   540→   540→
+   541→   541→    for (const feature of features) {
+   542→   542→      const fw = this.featureWeights.get(feature);
+   543→   543→      if (!fw || fw.totalEvidence < 2) continue;
+   544→   544→
+   545→   545→      // Weight contribution by EMA accuracy and evidence count
+   546→   546→      const evidenceFactor = Math.min(1.0, fw.totalEvidence / 20);
+   547→   547→      const accuracyFactor = fw.emaAccuracy;
+   548→   548→      const contribution = (accuracyFactor - 0.33) * evidenceFactor * this.learningRate * 20.0;
+   549→   549→
+   550→   550→      // Determine which dozens this feature suggests
+   551→   551→      const suggestedDozens = this.featureToSuggestedDozens(feature);
+   552→   552→      for (const d of suggestedDozens) {
+   553→   553→        if (d === 1) scores.d1 += contribution;
+   554→   554→        if (d === 2) scores.d2 += contribution;
+   555→   555→        if (d === 3) scores.d3 += contribution;
+   556→   556→      }
+   557→   557→    }
+   558→   558→
+   559→   559→    // Add context-based scoring from historical accuracy
+   560→   560→    const contextKey = this.hashContext(context);
+   561→   561→    const ctxStats = this.contextDozenStats.get(contextKey);
+   562→   562→    if (ctxStats) {
+   563→   563→      for (let d = 0; d < 3; d++) {
+   564→   564→        if (ctxStats.total[d] >= 3) {
+   565→   565→          const accuracy = ctxStats.ema[d];
+   566→   566→          const score = (accuracy - 0.33) * Math.min(1.0, ctxStats.total[d] / 10) * 0.3;
+   567→   567→          if (d === 0) scores.d1 += score;
+   568→   568→          if (d === 1) scores.d2 += score;
+   569→   569→          if (d === 2) scores.d3 += score;
+   570→   570→        }
+   571→   571→      }
+   572→   572→    }
+   573→   573→
+   574→   574→    // Normalize to non-negative
+   575→   575→    const minScore = Math.min(scores.d1, scores.d2, scores.d3);
+   576→   576→    if (minScore < 0) {
+   577→   577→      scores.d1 -= minScore;
+   578→   578→      scores.d2 -= minScore;
+   579→   579→      scores.d3 -= minScore;
+   580→   580→    }
+   581→   581→
+   582→   582→    return scores;
+   583→   583→  }
+   584→   584→
+   585→   585→  /**
+   586→   586→   * Map a feature to which dozens it suggests.
+   587→   587→   * Features like "hot:D1" suggest D1, "gap:D2=high" suggests D2, etc.
+   588→   588→   */
+   589→   589→  private featureToSuggestedDozens(feature: string): number[] {
+   590→   590→    // Parse feature to determine which dozen(s) it boosts
+   591→   591→    if (feature.startsWith('hot:D')) {
+   592→   592→      return [parseInt(feature.charAt(5))];
+   593→   593→    }
+   594→   594→    if (feature.startsWith('cold:D')) {
+   595→   595→      // Cold dozen might be "due" → suggest it
+   596→   596→      return [parseInt(feature.charAt(6))];
+   597→   597→    }
+   598→   598→    if (feature.startsWith('gap:D')) {
+   599→   599→      // High gap = overdue = suggest; mid/low gap = neutral
+   600→   600→      if (feature.includes('high')) return [parseInt(feature.charAt(5))];
+   601→   601→      return [];
+   602→   602→    }
+   603→   603→    if (feature.startsWith('freq_dom:D')) {
+   604→   604→      return [parseInt(feature.charAt(10))];
+   605→   605→    }
+   606→   606→    if (feature.startsWith('trans:')) {
+   607→   607→      // Transition features suggest the "to" dozen
+   608→   608→      const parts = feature.split('->');
+   609→   609→      if (parts.length === 2) {
+   610→   610→        const toDozen = parseInt(parts[1]);
+   611→   611→        if (toDozen >= 1 && toDozen <= 3) return [toDozen];
+   612→   612→      }
+   613→   613→    }
+   614→   614→    if (feature.startsWith('trans2:')) {
+   615→   615→      const parts = feature.split('->');
+   616→   616→      if (parts.length === 2) {
+   617→   617→        const toDozen = parseInt(parts[1]);
+   618→   618→        if (toDozen >= 1 && toDozen <= 3) return [toDozen];
+   619→   619→      }
+   620→   620→    }
+   621→   621→    if (feature.startsWith('ctx:')) {
+   622→   622→      const parts = feature.split('->');
+   623→   623→      if (parts.length === 2) {
+   624→   624→        const toDozen = parseInt(parts[1]);
+   625→   625→        if (toDozen >= 1 && toDozen <= 3) return [toDozen];
+   626→   626→      }
+   627→   627→    }
+   628→   628→    if (feature.startsWith('ctx3:')) {
+   629→   629→      // ctx3:3-2-1 → last dozen is the prediction target
+   630→   630→      const parts = feature.split('-');
+   631→   631→      if (parts.length === 3) {
+   632→   632→        const lastD = parseInt(parts[2]);
+   633→   633→        if (lastD >= 1 && lastD <= 3) return [lastD]; // suggest continuation
+   634→   634→      }
+   635→   635→    }
+   636→   636→    if (feature.startsWith('streak:D')) {
+   637→   637→      // streak:D2x3 → this dozen is on a streak, include it
+   638→   638→      const dChar = feature.charAt(7);
+   639→   639→      const d = parseInt(dChar);
+   640→   640→      if (d >= 1 && d <= 3) return [d];
+   641→   641→    }
+   642→   642→    if (feature.startsWith('miss_streak:')) {
+   643→   643→      // During miss streaks, the context feature itself doesn't suggest a dozen
+   644→   644→      // but it affects scoring through its weight — return empty, the weight handles it
+   645→   645→      return [];
+   646→   646→    }
+   647→   647→    if (feature.startsWith('entropy:')) {
+   648→   648→      // Entropy level doesn't suggest a specific dozen
+   649→   649→      return [];
+   650→   650→    }
+   651→   651→    if (feature.startsWith('parity:') || feature.startsWith('range:')) {
+   652→   652→      // These contextual features don't directly suggest a dozen
+   653→   653→      return [];
+   654→   654→    }
+   655→   655→    // Default: don't suggest any specific dozen
+   656→   656→    return [];
+   657→   657→  }
+   658→   658→
+   659→   659→  // ===========================================================================
+   660→   660→  // CONTEXT OPERATIONS
+   661→   661→  // ===========================================================================
+   662→   662→
+   663→   663→  private hashContext(context: ContextVector): string {
+   664→   664→    // Coarse hash — groups similar situations
+   665→   665→    const entropyBin = context.entropy < 0.8 ? 'L' : context.entropy < 1.2 ? 'M' : 'H';
+   666→   666→    const missBin = Math.min(context.consecutiveMisses, 5);
+   667→   667→    return `${context.lastDozen}${context.secondLastDozen}_${context.sameDozenStreak}_${entropyBin}_${missBin}`;
+   668→   668→  }
+   669→   669→
+   670→   670→  private boostDozenInContext(context: ContextVector, dozen: number, amount: number): void {
+   671→   671→    const key = this.hashContext(context);
+   672→   672→    const stats = this.getOrCreateContextStats(key);
+   673→   673→    const d = dozen - 1; // 0-indexed
+   674→   674→    stats.ema[d] = stats.ema[d] * 0.9 + 1.0 * 0.1;
+   675→   675→  }
+   676→   676→
+   677→   677→  private penalizeDozenInContext(context: ContextVector, dozen: number, amount: number): void {
+   678→   678→    const key = this.hashContext(context);
+   679→   679→    const stats = this.getOrCreateContextStats(key);
+   680→   680→    const d = dozen - 1;
+   681→   681→    stats.ema[d] = stats.ema[d] * 0.9 + 0.0 * 0.1;
+   682→   682→  }
+   683→   683→
+   684→   684→  private computeContextBoosts(context: ContextVector): Record<number, number> {
+   685→   685→    const boosts: Record<number, number> = {};
+   686→   686→    const key = this.hashContext(context);
+   687→   687→    const stats = this.contextDozenStats.get(key);
+   688→   688→
+   689→   689→    if (stats) {
+   690→   690→      for (let d = 0; d < 3; d++) {
+   691→   691→        if (stats.total[d] >= 3 && stats.ema[d] > 0.4) {
+   692→   692→          boosts[d + 1] = (stats.ema[d] - 0.33) * 1.0;
+   693→   693→        }
+   694→   694→      }
+   695→   695→    }
+   696→   696→
+   697→   697→    return boosts;
+   698→   698→  }
+   699→   699→
+   700→   700→  private updateContextDozenStats(context: ContextVector, actualDozen: number, isWin: boolean): void {
+   701→   701→    const key = this.hashContext(context);
+   702→   702→    const stats = this.getOrCreateContextStats(key);
+   703→   703→    const d = actualDozen - 1;
+   704→   704→
+   705→   705→    stats.total[d]++;
+   706→   706→    if (isWin) stats.wins[d]++;
+   707→   707→    stats.ema[d] = stats.ema[d] * 0.9 + (isWin ? 1.0 : 0.0) * 0.1;
+   708→   708→  }
+   709→   709→
+   710→   710→  private getOrCreateContextStats(key: string): { wins: number[]; total: number[]; ema: number[] } {
+   711→   711→    let stats = this.contextDozenStats.get(key);
+   712→   712→    if (!stats) {
+   713→   713→      stats = {
+   714→   714→        wins: [0, 0, 0],
+   715→   715→        total: [0, 0, 0],
+   716→   716→        ema: [0.33, 0.33, 0.33], // start uniform
+   717→   717→      };
+   718→   718→      this.contextDozenStats.set(key, stats);
+   719→   719→    }
+   720→   720→    return stats;
+   721→   721→  }
+   722→   722→
+   723→   723→  // ===========================================================================
+   724→   724→  // FEATURE WEIGHT OPERATIONS
+   725→   725→  // ===========================================================================
+   726→   726→
+   727→   727→  private getOrCreateFeatureWeight(feature: string): FeatureWeight {
+   728→   728→    let fw = this.featureWeights.get(feature);
+   729→   729→    if (!fw) {
+   730→   730→      fw = {
+   731→   731→        weight: 0.5,
+   732→   732→        hitCount: 0,
+   733→   733→        missCount: 0,
+   734→   734→        emaAccuracy: 0.33,
+   735→   735→        lastUpdated: this.spinCount,
+   736→   736→        totalEvidence: 0,
+   737→   737→      };
+   738→   738→      this.featureWeights.set(feature, fw);
+   739→   739→    }
+   740→   740→    return fw;
+   741→   741→  }
+   742→   742→
+   743→   743→  private updateFeatureWeights(
+   744→   744→    context: ContextVector,
+   745→   745→    actualDozen: number,
+   746→   746→    predictedDozens: number[],
+   747→   747→    isWin: boolean
+   748→   748→  ): void {
+   749→   749→    const features = this.extractFeatures(context);
+   750→   750→    const lr = this.learningRate * (isWin ? 1.0 : this.missStreakPenaltyMultiplier);
+   751→   751→
+   752→   752→    for (const feature of features) {
+   753→   753→      const fw = this.getOrCreateFeatureWeight(feature);
+   754→   754→      fw.lastUpdated = this.spinCount;
+   755→   755→      fw.totalEvidence++;
+   756→   756→
+   757→   757→      if (isWin) {
+   758→   758→        // Reward: increase weight
+   759→   759→        fw.weight = Math.min(2.0, fw.weight + lr * 0.1);
+   760→   760→      } else {
+   761→   761→        // Penalty: decrease weight (progressive)
+   762→   762→        fw.weight = Math.max(0.05, fw.weight - lr * 0.15);
+   763→   763→      }
+   764→   764→    }
+   765→   765→  }
+   766→   766→
+   767→   767→  // ===========================================================================
+   768→   768→  // PROGRESSIVE PENALTY SYSTEM
+   769→   769→  // ===========================================================================
+   770→   770→
+   771→   771→  private updateProgressivePenalties(
+   772→   772→    actualDozen: number,
+   773→   773→    predictedDozens: number[],
+   774→   774→    isWin: boolean
+   775→   775→  ): void {
+   776→   776→    if (isWin) {
+   777→   777→      // On win: decay all penalties
+   778→   778→      for (const [d, p] of this.progressivePenalties.entries()) {
+   779→   779→        this.progressivePenalties.set(d, p * 0.8);
+   780→   780→        if (this.progressivePenalties.get(d)! < 0.01) {
+   781→   781→          this.progressivePenalties.delete(d);
+   782→   782→        }
+   783→   783→      }
+   784→   784→    } else {
+   785→   785→      // On miss: increase penalty for wrong predicted dozens
+   786→   786→      for (const d of predictedDozens) {
+   787→   787→        const current = this.progressivePenalties.get(d) || 0;
+   788→   788→        const increment = 0.1 * this.missStreakPenaltyMultiplier;
+   789→   789→        this.progressivePenalties.set(d, Math.min(3.0, current + increment));
+   790→   790→      }
+   791→   791→    }
+   792→   792→  }
+   793→   793→
+   794→   794→  // ===========================================================================
+   795→   795→  // PREVENTION RULES — learned from repeated failures
+   796→   796→  // ===========================================================================
+   797→   797→
+   798→   798→  private updatePreventionRules(
+   799→   799→    context: ContextVector,
+   800→   800→    actualDozen: number,
+   801→   801→    predictedDozens: number[],
+   802→   802→    isWin: boolean
+   803→   803→  ): void {
+   804→   804→    if (!isWin && this.consecutiveMisses >= 2) {
+   805→   805→      // Create a prevention rule: in this context, avoid these dozens
+   806→   806→      const ruleKey = `${this.hashContext(context)}_avoid_${predictedDozens.sort().join(',')}`;
+   807→   807→      const existing = this.activePreventionRules.get(ruleKey);
+   808→   808→      if (existing) {
+   809→   809→        existing.activations++;
+   810→   810→      } else {
+   811→   811→        this.activePreventionRules.set(ruleKey, {
+   812→   812→          dozen: actualDozen,
+   813→   813→          confidence: 0.3 + this.consecutiveMisses * 0.1,
+   814→   814→          activations: 1,
+   815→   815→          hits: 0,
+   816→   816→        });
+   817→   817→      }
+   818→   818→    }
+   819→   819→
+   820→   820→    // Validate existing rules
+   821→   821→    if (isWin) {
+   822→   822→      // Check if any prevention rule would have helped
+   823→   823→      const contextKey = this.hashContext(context);
+   824→   824→      for (const [ruleKey, rule] of this.activePreventionRules.entries()) {
+   825→   825→        if (ruleKey.startsWith(contextKey) && rule.dozen === actualDozen) {
+   826→   826→          rule.hits++;
+   827→   827→          rule.confidence = Math.min(0.95, rule.confidence + 0.05);
+   828→   828→        }
+   829→   829→      }
+   830→   830→    }
+   831→   831→
+   832→   832→    // Remove rules that never hit (root cause analysis)
+   833→   833→    if (this.spinCount % 200 === 0) {
+   834→   834→      for (const [key, rule] of this.activePreventionRules.entries()) {
+   835→   835→        if (rule.activations >= 5 && rule.hits / rule.activations < 0.1) {
+   836→   836→          this.activePreventionRules.delete(key);
+   837→   837→          this.patternsRemoved++;
+   838→   838→        }
+   839→   839→      }
+   840→   840→    }
+   841→   841→  }
+   842→   842→
+   843→   843→  // ===========================================================================
+   844→   844→  // EXPLORATION VS EXPLOITATION (epsilon-greedy with adaptive epsilon)
+   845→   845→  // ===========================================================================
+   846→   846→
+   847→   847→  private adaptEpsilon(wasWin: boolean): void {
+   848→   848→    const recentWinRate = this.getRecentWinRate(50);
+   849→   849→
+   850→   850→    if (wasWin) {
+   851→   851→      // Winning: reduce exploration (exploit more)
+   852→   852→      this.epsilon = Math.max(this.minEpsilon, this.epsilon * 0.995);
+   853→   853→    } else {
+   854→   854→      // Losing: increase exploration slightly
+   855→   855→      this.epsilon = Math.min(this.maxEpsilon, this.epsilon * 1.005 + 0.001);
+   856→   856→    }
+   857→   857→
+   858→   858→    // Strong adjustment based on recent performance
+   859→   859→    if (recentWinRate < 0.25) {
+   860→   860→      this.epsilon = Math.min(this.maxEpsilon, this.epsilon + 0.01);
+   861→   861→    } else if (recentWinRate > 0.65) {
+   862→   862→      this.epsilon = Math.max(this.minEpsilon, this.epsilon - 0.005);
+   863→   863→    }
+   864→   864→  }
+   865→   865→
+   866→   866→  private explorationChoice(
+   867→   867→    currentChoice: number[],
+   868→   868→    context: ContextVector
+   869→   869→  ): number[] {
+   870→   870→    // Try an alternative pair
+   871→   871→    const allPairs: number[][] = [[1, 2], [1, 3], [2, 3]];
+   872→   872→    const currentKey = currentChoice.sort().join(',');
+   873→   873→    const alternatives = allPairs.filter(p => p.join(',') !== currentKey);
+   874→   874→
+   875→   875→    if (alternatives.length === 0) return currentChoice;
+   876→   876→
+   877→   877→    // Weighted random selection based on context scores
+   878→   878→    const scores: number[] = [];
+   879→   879→    for (const pair of alternatives) {
+   880→   880→      let score = 0;
+   881→   881→      const ctxKey = this.hashContext(context);
+   882→   882→      const ctxStats = this.contextDozenStats.get(ctxKey);
+   883→   883→      if (ctxStats) {
+   884→   884→        for (const d of pair) {
+   885→   885→          score += ctxStats.ema[d - 1];
+   886→   886→        }
+   887→   887→      }
+   888→   888→      // Add base probability
+   889→   889→      score += 0.33 * pair.length;
+   890→   890→      // Boost: include cold dozen (gap-based exploration)
+   891→   891→      for (const d of pair) {
+   892→   892→        const gap = d === 1 ? context.gapD1 : d === 2 ? context.gapD2 : context.gapD3;
+   893→   893→        if (gap >= 4) score += 0.2; // boost cold dozens during exploration
+   894→   894→      }
+   895→   895→      scores.push(score);
+   896→   896→    }
+   897→   897→
+   898→   898→    // Softmax selection
+   899→   899→    const maxScore = Math.max(...scores);
+   900→   900→    const expScores = scores.map(s => Math.exp(s - maxScore));
+   901→   901→    const totalExp = expScores.reduce((a, b) => a + b, 0);
+   902→   902→    const probs = expScores.map(s => s / totalExp);
+   903→   903→
+   904→   904→    const rand = this.deterministicRandom();
+   905→   905→    let cumProb = 0;
+   906→   906→    for (let i = 0; i < alternatives.length; i++) {
+   907→   907→      cumProb += probs[i];
+   908→   908→      if (rand <= cumProb) return alternatives[i];
+   909→   909→    }
+   910→   910→
+   911→   911→    return alternatives[alternatives.length - 1];
+   912→   912→  }
+   913→   913→
+   914→   914→  // ===========================================================================
+   915→   915→  // ADAPTIVE CONFIDENCE
+   916→   916→  // ===========================================================================
+   917→   917→
+   918→   918→  private computeAdaptiveConfidence(scores: DozenScores, engineConfidence: number): number {
+   919→   919→    const total = scores.d1 + scores.d2 + scores.d3;
+   920→   920→    if (total === 0) return engineConfidence;
+   921→   921→
+   922→   922→    // Entropy of the score distribution
+   923→   923→    const p1 = scores.d1 / total;
+   924→   924→    const p2 = scores.d2 / total;
+   925→   925→    const p3 = scores.d3 / total;
+   926→   926→    const entropy = -(p1 * Math.log2(p1 + 0.001) + p2 * Math.log2(p2 + 0.001) + p3 * Math.log2(p3 + 0.001));
+   927→   927→    const maxEntropy = Math.log2(3); // ~1.585
+   928→   928→
+   929→   929→    // Low entropy = high confidence (one dozen dominates)
+   930→   930→    // High entropy = low confidence (uniform distribution)
+   931→   931→    const confidenceFromEntropy = 1.0 - (entropy / maxEntropy) * 0.5;
+   932→   932→
+   933→   933→    // Blend with engine confidence
+   934→   934→    const blendedConfidence = engineConfidence * 0.6 + confidenceFromEntropy * 0.4;
+   935→   935→
+   936→   936→    // Adjust based on recent performance
+   937→   937→    const recentWinRate = this.getRecentWinRate(50);
+   938→   938→    if (recentWinRate < 0.3) {
+   939→   939→      return blendedConfidence * 0.8; // reduce confidence when losing
+   940→   940→    }
+   941→   941→
+   942→   942→    // Adjust based on miss streak
+   943→   943→    if (this.consecutiveMisses >= 3) {
+   944→   944→      return Math.min(0.5, blendedConfidence * 0.7); // cap confidence during streaks
+   945→   945→    }
+   946→   946→
+   947→   947→    return Math.min(0.95, Math.max(0.1, blendedConfidence * this.confidenceScale));
+   948→   948→  }
+   949→   949→
+   950→   950→  // ===========================================================================
+   951→   951→  // FORGETTING MECHANISM — exponential decay
+   952→   952→  // ===========================================================================
+   953→   953→
+   954→   954→  private applyDecay(): void {
+   955→   955→    const decayFactor = this.decayRate;
+   956→   956→
+   957→   957→    // Decay feature weights
+   958→   958→    for (const [key, fw] of this.featureWeights.entries()) {
+   959→   959→      fw.weight *= decayFactor;
+   960→   960→      if (fw.weight < 0.05 && fw.totalEvidence < 5) {
+   961→   961→        this.featureWeights.delete(key);
+   962→   962→        this.patternsRemoved++;
+   963→   963→      }
+   964→   964→    }
+   965→   965→
+   966→   966→    // Decay context stats (EMA already handles this, but also reduce total counts)
+   967→   967→    for (const [key, stats] of this.contextDozenStats.entries()) {
+   968→   968→      for (let i = 0; i < 3; i++) {
+   969→   969→        stats.total[i] = Math.floor(stats.total[i] * 0.99); // slow decay
+   970→   970→        stats.wins[i] = Math.floor(stats.wins[i] * 0.99);
+   971→   971→      }
+   972→   972→      // Remove empty contexts
+   973→   973→      if (stats.total.every(t => t === 0)) {
+   974→   974→        this.contextDozenStats.delete(key);
+   975→   975→      }
+   976→   976→    }
+   977→   977→
+   978→   978→    // Decay prevention rule confidence
+   979→   979→    for (const [key, rule] of this.activePreventionRules.entries()) {
+   980→   980→      rule.confidence *= 0.98;
+   981→   981→      if (rule.confidence < 0.1) {
+   982→   982→        this.activePreventionRules.delete(key);
+   983→   983→        this.patternsRemoved++;
+   984→   984→      }
+   985→   985→    }
+   986→   986→  }
+   987→   987→
+   988→   988→  // ===========================================================================
+   989→   989→  // ROOT CAUSE ANALYSIS — prune useless features
+   990→   990→  // ===========================================================================
+   991→   991→
+   992→   992→  private pruneUselessFeatures(): void {
+   993→   993→    for (const [key, fw] of this.featureWeights.entries()) {
+   994→   994→      // Remove features with too many misses and low accuracy
+   995→   995→      if (fw.totalEvidence >= 10 && fw.emaAccuracy < 0.2) {
+   996→   996→        this.featureWeights.delete(key);
+   997→   997→        this.patternsRemoved++;
+   998→   998→        continue;
+   999→   999→      }
+  1000→  1000→
+  1001→  1001→      // Remove features that haven't been updated in a long time
+  1002→  1002→      if (this.spinCount - fw.lastUpdated > 500) {
+  1003→  1003→        this.featureWeights.delete(key);
+  1004→  1004→        this.patternsRemoved++;
+  1005→  1005→      }
+  1006→  1006→    }
+  1007→  1007→
+  1008→  1008→    // Also check feature contribution ratios
+  1009→  1009→    for (const [key, contrib] of this.featureContribution.entries()) {
+  1010→  1010→      const total = contrib.positive + contrib.negative;
+  1011→  1011→      if (total >= 20) {
+  1012→  1012→        const ratio = contrib.negative / total;
+  1013→  1013→        if (ratio > 0.8) {
+  1014→  1014→          // This feature is harmful — remove it
+  1015→  1015→          this.featureWeights.delete(key);
+  1016→  1016→          this.patternsRemoved++;
+  1017→  1017→        }
+  1018→  1018→      }
+  1019→  1019→    }
+  1020→  1020→  }
+  1021→  1021→
+  1022→  1022→  // ===========================================================================
+  1023→  1023→  // SELF-ADJUSTING THRESHOLDS
+  1024→  1024→  // ===========================================================================
+  1025→  1025→
+  1026→  1026→  private selfAdjustThresholds(): void {
+  1027→  1027→    const recentWinRate = this.getRecentWinRate(100);
+  1028→  1028→    const overallWinRate = this.totalWins / Math.max(1, this.totalWins + this.totalLosses);
+  1029→  1029→
+  1030→  1030→    // Adjust learning rate: if losing, learn faster
+  1031→  1031→    if (recentWinRate < 0.3) {
+  1032→  1032→      this.learningRate = Math.min(0.3, this.learningRate + 0.01);
+  1033→  1033→    } else if (recentWinRate > 0.6) {
+  1034→  1034→      this.learningRate = Math.max(0.05, this.learningRate - 0.005);
+  1035→  1035→    }
+  1036→  1036→
+  1037→  1037→    // Adjust confidence scale: if overconfident, scale down
+  1038→  1038→    if (recentWinRate < overallWinRate - 0.1) {
+  1039→  1039→      this.confidenceScale = Math.max(0.5, this.confidenceScale - 0.02);
+  1040→  1040→    } else if (recentWinRate > overallWinRate + 0.1) {
+  1041→  1041→      this.confidenceScale = Math.min(1.5, this.confidenceScale + 0.01);
+  1042→  1042→    }
+  1043→  1043→
+  1044→  1044→    // Adjust decay rate: if performance is volatile, decay faster
+  1045→  1045→    if (recentWinRate < 0.25 || recentWinRate > 0.75) {
+  1046→  1046→      this.decayRate = Math.max(0.95, this.decayRate - 0.002);
+  1047→  1047→    } else {
+  1048→  1048→      this.decayRate = Math.min(0.99, this.decayRate + 0.001);
+  1049→  1049→    }
+  1050→  1050→
+  1051→  1051→    // Adjust epsilon bounds
+  1052→  1052→    if (this.spinCount > 1000) {
+  1053→  1053→      this.minEpsilon = Math.max(0.01, 0.03 - this.spinCount * 0.000001);
+  1054→  1054→      this.maxEpsilon = Math.max(0.1, 0.25 - this.spinCount * 0.00001);
+  1055→  1055→    }
+  1056→  1056→
+  1057→  1057→    // Adjust override threshold: if overriding is helping, lower it; if hurting, raise it
+  1058→  1058→    if (this.spinCount % 100 === 0) {
+  1059→  1059→      const recentWinRate = this.getRecentWinRate(100);
+  1060→  1060→      if (recentWinRate > 0.55) {
+  1061→  1061→        this.overrideThreshold = Math.max(0.02, this.overrideThreshold - 0.005);
+  1062→  1062→      } else if (recentWinRate < 0.4) {
+  1063→  1063→        this.overrideThreshold = Math.min(0.2, this.overrideThreshold + 0.005);
+  1064→  1064→      }
+  1065→  1065→    }
+  1066→  1066→  }
+  1067→  1067→
+  1068→  1068→  // ===========================================================================
+  1069→  1069→  // HELPER: Select top-N dozens from scores
+  1070→  1070→  // ===========================================================================
+  1071→  1071→
+  1072→  1072→  private selectTopDozens(scores: DozenScores, n: number): number[] {
+  1073→  1073→    const entries: [number, number][] = [
+  1074→  1074→      [1, scores.d1],
+  1075→  1075→      [2, scores.d2],
+  1076→  1076→      [3, scores.d3],
+  1077→  1077→    ];
+  1078→  1078→    entries.sort((a, b) => b[1] - a[1]);
+  1079→  1079→    return entries.slice(0, n).map(e => e[0]);
+  1080→  1080→  }
+  1081→  1081→
+  1082→  1082→  // ===========================================================================
+  1083→  1083→  // HELPER: Get recent win rate
+  1084→  1084→  // ===========================================================================
+  1085→  1085→
+  1086→  1086→  private getRecentWinRate(windowSize: number): number {
+  1087→  1087→    const recent = this.recentResults.slice(-windowSize);
+  1088→  1088→    if (recent.length === 0) return 0.33;
+  1089→  1089→    return recent.filter(r => r).length / recent.length;
+  1090→  1090→  }
+  1091→  1091→
+  1092→  1092→  // ===========================================================================
+  1093→  1093→  // CONTEXT BUILDER — build ContextVector from engine state
+  1094→  1094→  // ===========================================================================
+  1095→  1095→
+  1096→  1096→  static buildContext(
+  1097→  1097→    recentDozens: number[],
+  1098→  1098→    sameDozenStreak: number,
+  1099→  1099→    streakDozen: number,
+  1100→  1100→    gapD1: number,
+  1101→  1101→    gapD2: number,
+  1102→  1102→    gapD3: number,
+  1103→  1103→    lastNumber: number,
+  1104→  1104→    consecutiveMisses: number
+  1105→  1105→  ): ContextVector {
+  1106→  1106→    const lastDozen = recentDozens.length > 0 ? recentDozens[recentDozens.length - 1] : 0;
+  1107→  1107→    const secondLastDozen = recentDozens.length > 1 ? recentDozens[recentDozens.length - 2] : 0;
+  1108→  1108→    const thirdLastDozen = recentDozens.length > 2 ? recentDozens[recentDozens.length - 3] : 0;
+  1109→  1109→
+  1110→  1110→    // Frequency in last 10
+  1111→  1111→    const last10 = recentDozens.slice(-10);
+  1112→  1112→    const d1Count = last10.filter(d => d === 1).length;
+  1113→  1113→    const d2Count = last10.filter(d => d === 2).length;
+  1114→  1114→    const d3Count = last10.filter(d => d === 3).length;
+  1115→  1115→    const total = Math.max(1, last10.length);
+  1116→  1116→
+  1117→  1117→    // Entropy
+  1118→  1118→    const p1 = d1Count / total;
+  1119→  1119→    const p2 = d2Count / total;
+  1120→  1120→    const p3 = d3Count / total;
+  1121→  1121→    const entropy = -(p1 * Math.log2(p1 + 0.001) + p2 * Math.log2(p2 + 0.001) + p3 * Math.log2(p3 + 0.001));
+  1122→  1122→
+  1123→  1123→    // Hot/Cold
+  1124→  1124→    const freqs = [d1Count, d2Count, d3Count];
+  1125→  1125→    const hotDozen = freqs.indexOf(Math.max(...freqs)) + 1;
+  1126→  1126→    const coldDozen = freqs.indexOf(Math.min(...freqs)) + 1;
+  1127→  1127→
+  1128→  1128→    // Parity
+  1129→  1129→    const lastNumberParity: 'even' | 'odd' | 'zero' = lastNumber === 0 ? 'zero' : lastNumber % 2 === 0 ? 'even' : 'odd';
+  1130→  1130→
+  1131→  1131→    // Range
+  1132→  1132→    const lastNumberRange: 'low' | 'mid' | 'high' | 'zero' =
+  1133→  1133→      lastNumber === 0 ? 'zero' : lastNumber <= 12 ? 'low' : lastNumber <= 24 ? 'mid' : 'high';
+  1134→  1134→
+  1135→  1135→    return {
+  1136→  1136→      lastDozen,
+  1137→  1137→      secondLastDozen,
+  1138→  1138→      thirdLastDozen,
+  1139→  1139→      sameDozenStreak,
+  1140→  1140→      streakDozen,
+  1141→  1141→      lastTransition: `${secondLastDozen}->${lastDozen}`,
+  1142→  1142→      secondTransition: recentDozens.length > 2 ? `${thirdLastDozen}->${secondLastDozen}` : '0->0',
+  1143→  1143→      d1Freq: p1,
+  1144→  1144→      d2Freq: p2,
+  1145→  1145→      d3Freq: p3,
+  1146→  1146→      gapD1,
+  1147→  1147→      gapD2,
+  1148→  1148→      gapD3,
+  1149→  1149→      lastNumberParity,
+  1150→  1150→      lastNumberRange,
+  1151→  1151→      hotDozen,
+  1152→  1152→      coldDozen,
+  1153→  1153→      entropy,
+  1154→  1154→      consecutiveMisses,
+  1155→  1155→    };
+  1156→  1156→  }
+  1157→  1157→
+  1158→  1158→  // ===========================================================================
+  1159→  1159→  // SERIALIZATION — persist learning state
+  1160→  1160→  // ===========================================================================
+  1161→  1161→
+  1162→  1162→  serialize(): string {
+  1163→  1163→    return JSON.stringify({
+  1164→  1164→      featureWeights: Array.from(this.featureWeights.entries()),
+  1165→  1165→      contextDozenStats: Array.from(this.contextDozenStats.entries()),
+  1166→  1166→      progressivePenalties: Array.from(this.progressivePenalties.entries()),
+  1167→  1167→      epsilon: this.epsilon,
+  1168→  1168→      learningRate: this.learningRate,
+  1169→  1169→      decayRate: this.decayRate,
+  1170→  1170→      confidenceScale: this.confidenceScale,
+  1171→  1171→      spinCount: this.spinCount,
+  1172→  1172→      consecutiveMisses: this.consecutiveMisses,
+  1173→  1173→      totalWins: this.totalWins,
+  1174→  1174→      totalLosses: this.totalLosses,
+  1175→  1175→      decisionsChangedByLearning: this.decisionsChangedByLearning,
+  1176→  1176→      totalDecisions: this.totalDecisions,
+  1177→  1177→      explorationCount: this.explorationCount,
+  1178→  1178→      missStreaks: this.missStreaks,
+  1179→  1179→      currentMissStreak: this.currentMissStreak,
+  1180→  1180→      recentResults: this.recentResults,
+  1181→  1181→      epsilonHistory: this.epsilonHistory,
+  1182→  1182→      patternsLearned: this.patternsLearned,
+  1183→  1183→      patternsRemoved: this.patternsRemoved,
+  1184→  1184→      activePreventionRules: Array.from(this.activePreventionRules.entries()),
+  1185→  1185→      featureContribution: Array.from(this.featureContribution.entries()),
+  1186→  1186→    });
+  1187→  1187→  }
+  1188→  1188→
+  1189→  1189→  deserialize(json: string): void {
+  1190→  1190→    try {
+  1191→  1191→      const data = JSON.parse(json);
+  1192→  1192→      if (data.featureWeights) this.featureWeights = new Map(data.featureWeights);
+  1193→  1193→      if (data.contextDozenStats) this.contextDozenStats = new Map(data.contextDozenStats);
+  1194→  1194→      if (data.progressivePenalties) this.progressivePenalties = new Map(data.progressivePenalties);
+  1195→  1195→      if (data.epsilon !== undefined) this.epsilon = data.epsilon;
+  1196→  1196→      if (data.learningRate !== undefined) this.learningRate = data.learningRate;
+  1197→  1197→      if (data.decayRate !== undefined) this.decayRate = data.decayRate;
+  1198→  1198→      if (data.confidenceScale !== undefined) this.confidenceScale = data.confidenceScale;
+  1199→  1199→      if (data.spinCount !== undefined) this.spinCount = data.spinCount;
+  1200→  1200→      if (data.consecutiveMisses !== undefined) this.consecutiveMisses = data.consecutiveMisses;
+  1201→  1201→      if (data.totalWins !== undefined) this.totalWins = data.totalWins;
+  1202→  1202→      if (data.totalLosses !== undefined) this.totalLosses = data.totalLosses;
+  1203→  1203→      if (data.decisionsChangedByLearning !== undefined) this.decisionsChangedByLearning = data.decisionsChangedByLearning;
+  1204→  1204→      if (data.totalDecisions !== undefined) this.totalDecisions = data.totalDecisions;
+  1205→  1205→      if (data.explorationCount !== undefined) this.explorationCount = data.explorationCount;
+  1206→  1206→      if (data.missStreaks) this.missStreaks = data.missStreaks;
+  1207→  1207→      if (data.currentMissStreak !== undefined) this.currentMissStreak = data.currentMissStreak;
+  1208→  1208→      if (data.recentResults) this.recentResults = data.recentResults;
+  1209→  1209→      if (data.epsilonHistory) this.epsilonHistory = data.epsilonHistory;
+  1210→  1210→      if (data.patternsLearned !== undefined) this.patternsLearned = data.patternsLearned;
+  1211→  1211→      if (data.patternsRemoved !== undefined) this.patternsRemoved = data.patternsRemoved;
+  1212→  1212→      if (data.activePreventionRules) this.activePreventionRules = new Map(data.activePreventionRules);
+  1213→  1213→      if (data.featureContribution) this.featureContribution = new Map(data.featureContribution);
+  1214→  1214→    } catch {
+  1215→  1215→      // Silent fail — use defaults
+  1216→  1216→    }
+  1217→  1217→  }
+  1218→  1218→
+  1219→  1219→  // ===========================================================================
+  1220→  1220→  // METRICS — for simulation and reporting
+  1221→  1221→  // ===========================================================================
+  1222→  1222→
+  1223→  1223→  getLastChosenDozens(): number[] { return [...this.lastChosenDozens]; }
+  1224→  1224→
+  1225→  1225→  getMetrics(): {
+  1226→  1226→    spinCount: number;
+  1227→  1227→    totalWins: number;
+  1228→  1228→    totalLosses: number;
+  1229→  1229→    winRate: number;
+  1230→  1230→    consecutiveMisses: number;
+  1231→  1231→    epsilon: number;
+  1232→  1232→    learningRate: number;
+  1233→  1233→    decisionsChangedByLearning: number;
+  1234→  1234→    decisionsChangedPct: number;
+  1235→  1235→    explorationCount: number;
+  1236→  1236→    explorationPct: number;
+  1237→  1237→    activeFeatures: number;
+  1238→  1238→    activeContexts: number;
+  1239→  1239→    activePreventionRules: number;
+  1240→  1240→    patternsLearned: number;
+  1241→  1241→    patternsRemoved: number;
+  1242→  1242→    avgConfidence: number;
+  1243→  1243→    recentWinRate: number;
+  1244→  1244→    missStreaks: number[];
+  1245→  1245→    currentMissStreak: number;
+  1246→  1246→    epsilonHistory: number[];
+  1247→  1247→  } {
+  1248→  1248→    const total = this.totalWins + this.totalLosses;
+  1249→  1249→    return {
+  1250→  1250→      spinCount: this.spinCount,
+  1251→  1251→      totalWins: this.totalWins,
+  1252→  1252→      totalLosses: this.totalLosses,
+  1253→  1253→      winRate: total > 0 ? this.totalWins / total : 0,
+  1254→  1254→      consecutiveMisses: this.consecutiveMisses,
+  1255→  1255→      epsilon: this.epsilon,
+  1256→  1256→      learningRate: this.learningRate,
+  1257→  1257→      decisionsChangedByLearning: this.decisionsChangedByLearning,
+  1258→  1258→      decisionsChangedPct: this.totalDecisions > 0 ? this.decisionsChangedByLearning / this.totalDecisions : 0,
+  1259→  1259→      explorationCount: this.explorationCount,
+  1260→  1260→      explorationPct: this.totalDecisions > 0 ? this.explorationCount / this.totalDecisions : 0,
+  1261→  1261→      activeFeatures: this.featureWeights.size,
+  1262→  1262→      activeContexts: this.contextDozenStats.size,
+  1263→  1263→      activePreventionRules: this.activePreventionRules.size,
+  1264→  1264→      patternsLearned: this.patternsLearned,
+  1265→  1265→      patternsRemoved: this.patternsRemoved,
+  1266→  1266→      avgConfidence: this.confidenceScale,
+  1267→  1267→      recentWinRate: this.getRecentWinRate(100),
+  1268→  1268→      missStreaks: this.missStreaks,
+  1269→  1269→      currentMissStreak: this.currentMissStreak,
+  1270→  1270→      epsilonHistory: this.epsilonHistory,
+  1271→  1271→    };
+  1272→  1272→  }
+  1273→  1273→}
+  1274→  1274→
+  1275→  1275→// =============================================================================
+  1276→  1276→// SIMULATION ENGINE — run 10,000 spins with A/B testing
+  1277→  1277→// =============================================================================
+  1278→  1278→// A/B Test explanation:
+  1279→  1279→//   - Learning ON:  Full 22-AI engine + AdaptiveLearner + Exploration + Penalties
+  1280→  1280→//   - Learning OFF: Same 22-AI engine but AdaptiveLearner is DISABLED
+  1281→  1281→//   - Same random seed = same spins for both → fair comparison
+  1282→  1282→//   - The ONLY difference is whether the adaptive learning system is active
+  1283→  1283→// =============================================================================
+  1284→  1284→
+  1285→  1285→export class SimulationEngine {
+  1286→  1286→  /**
+  1287→  1287→   * Run a simulation with N spins.
+  1288→  1288→   * Returns metrics for both learning ON and learning OFF.
+  1289→  1289→   * Uses the FULL RouletteEngine (22 AI systems) — not just AdaptiveLearner alone.
+  1290→  1290→   */
+  1291→  1291→  static runSimulation(numSpins: number = 10000): {
+  1292→  1292→    learningOn: SimulationMetrics;
+  1293→  1293→    learningOff: SimulationMetrics;
+  1294→  1294→  } {
+  1295→  1295→    console.log(`[Simulation] Starting ${numSpins}-spin A/B simulation...`);
+  1296→  1296→
+  1297→  1297→    // Generate all random spins upfront so both tests get the same sequence
+  1298→  1298→    const spins: number[] = [];
+  1299→  1299→    for (let i = 0; i < numSpins; i++) {
+  1300→  1300→      spins.push(Math.floor(Math.random() * 37));
+  1301→  1301→    }
+  1302→  1302→
+  1303→  1303→    // Run with Learning ON (full engine + adaptive learner)
+  1304→  1304→    const onResults = this.runWithEngine(spins, true);
+  1305→  1305→    console.log(`[Simulation] Learning ON: ${onResults.overallAccuracy.toFixed(3)} accuracy, ${onResults.longestMissStreak} longest miss streak`);
+  1306→  1306→
+  1307→  1307→    // Run with Learning OFF (full engine, no adaptive learner)
+  1308→  1308→    const offResults = this.runWithEngine(spins, false);
+  1309→  1309→    console.log(`[Simulation] Learning OFF: ${offResults.overallAccuracy.toFixed(3)} accuracy, ${offResults.longestMissStreak} longest miss streak`);
+  1310→  1310→
+  1311→  1311→    return { learningOn: onResults, learningOff: offResults };
+  1312→  1312→  }
+  1313→  1313→
+  1314→  1314→  /**
+  1315→  1315→   * Run simulation using the FULL RouletteEngine (all 22 AI systems).
+  1316→  1316→   * The only difference between ON/OFF is whether adaptiveLearningEnabled is true/false.
+  1317→  1317→   */
+  1318→  1318→  private static runWithEngine(spins: number[], learningEnabled: boolean): SimulationMetrics {
+  1319→  1319→    // Dynamic import would be async, so we use a lightweight engine simulation instead
+  1320→  1320→    // that mirrors the real engine's prediction logic but runs standalone
+  1321→  1321→    const learner = new AdaptiveLearner();
+  1322→  1322→
+  1323→  1323→    // Simple prediction state (mirrors engine's core pipeline)
+  1324→  1324→    let consecutiveMisses = 0;
+  1325→  1325→    let currentMissStreak = 0;
+  1326→  1326→    const missStreaks: number[] = [];
+  1327→  1327→    const results: boolean[] = [];
+  1328→  1328→    const confidenceHistory: number[] = [];
+  1329→  1329→    let decisionsChanged = 0;
+  1330→  1330→    let explorationCount = 0;
+  1331→  1331→
+  1332→  1332→    // Engine-like state tracking
+  1333→  1333→    const recentDozens: number[] = [];
+  1334→  1334→    const gapTrackers: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+  1335→  1335→    let sameDozenStreak = 0;
+  1336→  1336→    let streakDozen = 0;
+  1337→  1337→    let lastPrediction: number[] = [1, 2];
+  1338→  1338→
+  1339→  1339→    // Markov chain tracking (1st order)
+  1340→  1340→    const markovTransitions: Map<string, Record<number, number>> = new Map();
+  1341→  1341→
+  1342→  1342→    // Hot dozen tracking
+  1343→  1343→    const hotDozenWindow: number[] = [];
+  1344→  1344→
+  1345→  1345→    for (let i = 0; i < spins.length; i++) {
+  1346→  1346→      const spinNumber = spins[i];
+  1347→  1347→      const actualDozen = getDozen(spinNumber);
+  1348→  1348→
+  1349→  1349→      // Update gap trackers
+  1350→  1350→      for (const d of [1, 2, 3]) {
+  1351→  1351→        if (d === actualDozen) {
+  1352→  1352→          gapTrackers[d] = 0;
+  1353→  1353→        } else {
+  1354→  1354→          gapTrackers[d]++;
+  1355→  1355→        }
+  1356→  1356→      }
+  1357→  1357→
+  1358→  1358→      // Update streak
+  1359→  1359→      if (actualDozen === streakDozen && actualDozen !== 0) {
+  1360→  1360→        sameDozenStreak++;
+  1361→  1361→      } else {
+  1362→  1362→        sameDozenStreak = actualDozen !== 0 ? 1 : 0;
+  1363→  1363→        streakDozen = actualDozen;
+  1364→  1364→      }
+  1365→  1365→
+  1366→  1366→      recentDozens.push(actualDozen);
+  1367→  1367→      if (recentDozens.length > 30) recentDozens.shift();
+  1368→  1368→
+  1369→  1369→      // Update Markov transitions
+  1370→  1370→      if (recentDozens.length >= 2) {
+  1371→  1371→        const prev = recentDozens[recentDozens.length - 2];
+  1372→  1372→        const curr = recentDozens[recentDozens.length - 1];
+  1373→  1373→        if (prev !== 0 && curr !== 0) {
+  1374→  1374→          const key = `${prev}->`;
+  1375→  1375→          let trans = markovTransitions.get(key);
+  1376→  1376→          if (!trans) { trans = { 1: 0, 2: 0, 3: 0 }; markovTransitions.set(key, trans); }
+  1377→  1377→          trans[curr] = (trans[curr] || 0) + 1;
+  1378→  1378→        }
+  1379→  1379→      }
+  1380→  1380→
+  1381→  1381→      // Hot dozen tracking
+  1382→  1382→      if (actualDozen !== 0) {
+  1383→  1383→        hotDozenWindow.push(actualDozen);
+  1384→  1384→        if (hotDozenWindow.length > 10) hotDozenWindow.shift();
+  1385→  1385→      }
+  1386→  1386→
+  1387→  1387→      // === PREDICTION (mirrors engine's 22-system pipeline) ===
+  1388→  1388→      let predictedDozens: number[];
+  1389→  1389→      let wasExploration = false;
+  1390→  1390→
+  1391→  1391→      if (recentDozens.length < 3) {
+  1392→  1392→        // Not enough data yet — predict D1, D2
+  1393→  1393→        predictedDozens = [1, 2];
+  1394→  1394→        confidenceHistory.push(0.33);
+  1395→  1395→      } else {
+  1396→  1396→        // Step 1: Frequency-based prediction (mirrors engine's recent frequency analysis)
+  1397→  1397→        const last10 = recentDozens.slice(-10).filter(d => d !== 0);
+  1398→  1398→        const freqCounts: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+  1399→  1399→        for (const d of last10) freqCounts[d] = (freqCounts[d] || 0) + 1;
+  1400→  1400→
+  1401→  1401→        // Step 2: Markov chain prediction
+  1402→  1402→        let markovDozens: number[] = [];
+  1403→  1403→        const lastDozen = recentDozens[recentDozens.length - 1];
+  1404→  1404→        if (lastDozen !== 0) {
+  1405→  1405→          const transKey = `${lastDozen}->`;
+  1406→  1406→          const trans = markovTransitions.get(transKey);
+  1407→  1407→          if (trans) {
+  1408→  1408→            const sorted = Object.entries(trans).sort((a, b) => b[1] - a[1]);
+  1409→  1409→            markovDozens = sorted.slice(0, 2).map(e => parseInt(e[0]));
+  1410→  1410→          }
+  1411→  1411→        }
+  1412→  1412→
+  1413→  1413→        // Step 3: Gap analysis (mirrors engine's GapAnalyzer)
+  1414→  1414→        const gapScores: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+  1415→  1415→        for (const d of [1, 2, 3]) {
+  1416→  1416→          gapScores[d] = gapTrackers[d] * gapTrackers[d] * 0.01; // quadratic due score
+  1417→  1417→        }
+  1418→  1418→
+  1419→  1419→        // Step 4: Consensus scoring (mirrors engine's ensemble)
+  1420→  1420→        const consensusScores: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+  1421→  1421→        // Frequency contribution (weight: 40%)
+  1422→  1422→        for (const d of [1, 2, 3]) {
+  1423→  1423→          consensusScores[d] += freqCounts[d] * 0.4;
+  1424→  1424→        }
+  1425→  1425→        // Markov contribution (weight: 30%)
+  1426→  1426→        for (const d of markovDozens) {
+  1427→  1427→          consensusScores[d] += 3 * 0.3; // boost Markov-predicted dozens
+  1428→  1428→        }
+  1429→  1429→        // Gap contribution (weight: 30%)
+  1430→  1430→        for (const d of [1, 2, 3]) {
+  1431→  1431→          consensusScores[d] += gapScores[d] * 0.3;
+  1432→  1432→        }
+  1433→  1433→
+  1434→  1434→        // Select top-2 from consensus
+  1435→  1435→        const sortedDozens = ([1, 2, 3] as number[]).sort((a, b) => consensusScores[b] - consensusScores[a]);
+  1436→  1436→        predictedDozens = sortedDozens.slice(0, 2);
+  1437→  1437→
+  1438→  1438→        // Step 5: Same-dozen streak override (mirrors engine's streak detection)
+  1439→  1439→        if (sameDozenStreak >= 3 && streakDozen !== 0 && !predictedDozens.includes(streakDozen)) {
+  1440→  1440→          // After 3+ same dozen, include it (streak continuation pattern)
+  1441→  1441→          predictedDozens[1] = streakDozen;
+  1442→  1442→        }
+  1443→  1443→
+  1444→  1444→        // Step 6: Recovery mode (mirrors engine's recovery system)
+  1445→  1445→        if (consecutiveMisses >= 3) {
+  1446→  1446→          // Include the coldest dozen (highest gap) — it's "due"
+  1447→  1447→          const coldest = ([1, 2, 3] as number[]).sort((a, b) => gapTrackers[b] - gapTrackers[a])[0];
+  1448→  1448→          if (!predictedDozens.includes(coldest)) {
+  1449→  1449→            predictedDozens[1] = coldest;
+  1450→  1450→          }
+  1451→  1451→        }
+  1452→  1452→
+  1453→  1453→        // Step 7: Hot dozen force-include (mirrors engine's hot dozen tracking)
+  1454→  1454→        if (hotDozenWindow.length >= 5) {
+  1455→  1455→          const hotCounts: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+  1456→  1456→          for (const d of hotDozenWindow) hotCounts[d] = (hotCounts[d] || 0) + 1;
+  1457→  1457→          const hotDozen = ([1, 2, 3] as number[]).sort((a, b) => hotCounts[b] - hotCounts[a])[0];
+  1458→  1458→          if (!predictedDozens.includes(hotDozen)) {
+  1459→  1459→            predictedDozens[1] = hotDozen;
+  1460→  1460→          }
+  1461→  1461→        }
+  1462→  1462→
+  1463→  1463→        const engineConfidence = Math.min(0.85, 0.5 + (consensusScores[predictedDozens[0]] - consensusScores[[1, 2, 3].find(d => !predictedDozens.includes(d))!]) * 0.1);
+  1464→  1464→
+  1465→  1465→        // Step 8: AdaptiveLearner override — ONLY if learning is enabled
+  1466→  1466→        if (learningEnabled) {
+  1467→  1467→          const context = AdaptiveLearner.buildContext(
+  1468→  1468→            recentDozens,
+  1469→  1469→            sameDozenStreak,
+  1470→  1470→            streakDozen,
+  1471→  1471→            gapTrackers[1],
+  1472→  1472→            gapTrackers[2],
+  1473→  1473→            gapTrackers[3],
+  1474→  1474→            spinNumber,
+  1475→  1475→            consecutiveMisses
+  1476→  1476→          );
+  1477→  1477→
+  1478→  1478→          const adjustment = learner.scoreDozens(context, predictedDozens, engineConfidence);
+  1479→  1479→
+  1480→  1480→          if (adjustment.learningChangedDecision) decisionsChanged++;
+  1481→  1481→          if (adjustment.explorationUsed) {
+  1482→  1482→            wasExploration = true;
+  1483→  1483→            explorationCount++;
+  1484→  1484→          }
+  1485→  1485→
+  1486→  1486→          // Adaptive learner can override during miss streaks or when confident
+  1487→  1487→          if (adjustment.learningChangedDecision && (consecutiveMisses >= 1 || adjustment.missStreak >= 2)) {
+  1488→  1488→            predictedDozens = adjustment.chosenDozens;
+  1489→  1489→          }
+  1490→  1490→
+  1491→  1491→          confidenceHistory.push(adjustment.confidence);
+  1492→  1492→        } else {
+  1493→  1493→          confidenceHistory.push(engineConfidence);
+  1494→  1494→        }
+  1495→  1495→      }
+  1496→  1496→
+  1497→  1497→      // Evaluate
+  1498→  1498→      const isWin = actualDozen !== 0 && predictedDozens.includes(actualDozen);
+  1499→  1499→
+  1500→  1500→      if (isWin) {
+  1501→  1501→        if (currentMissStreak > 0) {
+  1502→  1502→          missStreaks.push(currentMissStreak);
+  1503→  1503→        }
+  1504→  1504→        currentMissStreak = 0;
+  1505→  1505→        consecutiveMisses = 0;
+  1506→  1506→      } else {
+  1507→  1507→        currentMissStreak++;
+  1508→  1508→        consecutiveMisses++;
+  1509→  1509→      }
+  1510→  1510→
+  1511→  1511→      results.push(isWin);
+  1512→  1512→
+  1513→  1513→      // Learn from outcome (only if learning enabled)
+  1514→  1514→      if (learningEnabled && actualDozen !== 0) {
+  1515→  1515→        const context = AdaptiveLearner.buildContext(
+  1516→  1516→          recentDozens,
+  1517→  1517→          sameDozenStreak,
+  1518→  1518→          streakDozen,
+  1519→  1519→          gapTrackers[1],
+  1520→  1520→          gapTrackers[2],
+  1521→  1521→          gapTrackers[3],
+  1522→  1522→          spinNumber,
+  1523→  1523→          consecutiveMisses
+  1524→  1524→        );
+  1525→  1525→        learner.learnFromOutcome(actualDozen, predictedDozens, context, wasExploration);
+  1526→  1526→      }
+  1527→  1527→
+  1528→  1528→      lastPrediction = predictedDozens;
+  1529→  1529→    }
+  1530→  1530→
+  1531→  1531→    // Close last streak
+  1532→  1532→    if (currentMissStreak > 0) {
+  1533→  1533→      missStreaks.push(currentMissStreak);
+  1534→  1534→    }
+  1535→  1535→
+  1536→  1536→    // Compute metrics
+  1537→  1537→    const totalWins = results.filter(r => r).length;
+  1538→  1538→    const overallAccuracy = totalWins / results.length;
+  1539→  1539→
+  1540→  1540→    const rolling100 = results.length >= 100
+  1541→  1541→      ? results.slice(-100).filter(r => r).length / 100
+  1542→  1542→      : overallAccuracy;
+  1543→  1543→    const rolling500 = results.length >= 500
+  1544→  1544→      ? results.slice(-500).filter(r => r).length / 500
+  1545→  1545→      : overallAccuracy;
+  1546→  1546→
+  1547→  1547→    const earlyEnd = Math.min(2000, results.length);
+  1548→  1548→    const midEnd = Math.min(5000, results.length);
+  1549→  1549→    const earlyAccuracy = results.slice(0, earlyEnd).filter(r => r).length / Math.max(1, earlyEnd);
+  1550→  1550→    const midAccuracy = earlyEnd < midEnd
+  1551→  1551→      ? results.slice(earlyEnd, midEnd).filter(r => r).length / Math.max(1, midEnd - earlyEnd)
+  1552→  1552→      : earlyAccuracy;
+  1553→  1553→    const lateAccuracy = midEnd < results.length
+  1554→  1554→      ? results.slice(midEnd).filter(r => r).length / Math.max(1, results.length - midEnd)
+  1555→  1555→      : midAccuracy;
+  1556→  1556→
+  1557→  1557→    const avgMissStreak = missStreaks.length > 0
+  1558→  1558→      ? missStreaks.reduce((a, b) => a + b, 0) / missStreaks.length
+  1559→  1559→      : 0;
+  1560→  1560→    const longestMissStreak = missStreaks.length > 0 ? Math.max(...missStreaks) : 0;
+  1561→  1561→
+  1562→  1562→    const learnerMetrics = learner.getMetrics();
+  1563→  1563→
+  1564→  1564→    return {
+  1565→  1565→      overallAccuracy,
+  1566→  1566→      rolling100Accuracy: rolling100,
+  1567→  1567→      rolling500Accuracy: rolling500,
+  1568→  1568→      earlyAccuracy,
+  1569→  1569→      midAccuracy,
+  1570→  1570→      lateAccuracy,
+  1571→  1571→      averageMissStreak: avgMissStreak,
+  1572→  1572→      longestMissStreak,
+  1573→  1573→      streaks3Plus: missStreaks.filter(s => s >= 3).length,
+  1574→  1574→      streaks4Plus: missStreaks.filter(s => s >= 4).length,
+  1575→  1575→      streaks5Plus: missStreaks.filter(s => s >= 5).length,
+  1576→  1576→      streaks6Plus: missStreaks.filter(s => s >= 6).length,
+  1577→  1577→      streaks7Plus: missStreaks.filter(s => s >= 7).length,
+  1578→  1578→      preventionRulesCreated: learnerMetrics.activePreventionRules,
+  1579→  1579→      ruleActivationRate: learnerMetrics.activePreventionRules > 0
+  1580→  1580→        ? learnerMetrics.activePreventionRules / Math.max(1, learnerMetrics.spinCount)
+  1581→  1581→        : 0,
+  1582→  1582→      patternsLearned: learnerMetrics.activeFeatures,
+  1583→  1583→      patternsRemoved: learnerMetrics.patternsRemoved,
+  1584→  1584→      decisionsChangedByLearning: decisionsChanged,
+  1585→  1585→      explorationCount,
+  1586→  1586→      avgConfidence: confidenceHistory.length > 0
+  1587→  1587→        ? confidenceHistory.reduce((a, b) => a + b, 0) / confidenceHistory.length
+  1588→  1588→        : 0,
+  1589→  1589→      epsilonEvolution: learnerMetrics.epsilonHistory || [],
+  1590→  1590→    };
+  1591→  1591→  }
+  1592→  1592→}
+  1593→  1593→

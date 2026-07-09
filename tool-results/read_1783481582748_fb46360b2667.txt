@@ -1,0 +1,250 @@
+   260→
+   261→NOTE: the trend analyzer's STREAK type only fires at streakLength ≥ 3 (trend-analyzer.ts:133). So for streaks of length 3-4, the system FOLLOWS. At length 5+, it BETS AGAINST.
+   262→
+   263→ADDITIONAL ANTI-TREND OVERRIDES in the engine that produces the user-visible color:
+   264→  • engine.ts:752-755 — RECOVERY OVERRIDE: `if (consecutiveMisses >= STRONG_RECOVERY_THRESHOLD (3)) combinedColor = opposite(this.lastPredictedColor); combinedConf *= 1.1;` — after 3 misses, force OPPOSITE of last pick AND bump confidence. Pure gambler's-fallacy reversal.
+   265→  • engine.ts:892-899 — `predictRecovery`: gap-based; fallback `opposite(this.lastPredictedColor)` with conf 0.55.
+   266→  • engine.ts:857-865 — `predictOscillation`: if last 4 alternate, predict opposite of last.
+   267→  • ai-combined-engine.ts:123-130 — streaks ≥4 → confidence ×= 0.88; ≥6 → confidence ×= 0.75 (penalize trend-following).
+   268→  • pattern-engine.ts:163-179 — `detectMirror`: deterministic `opposite(last)` whenever a mirror window is detected.
+   269→
+   270→TREND-FOLLOWING components (also present, but partially cancelled by the above):
+   271→  • engine.ts:845-855 — `predictFrequency`: if |low-high| ≥ 2 in last 10, follow majority.
+   272→  • engine.ts:880-890 — `predictHot`: if ≥7 of last 10 are one color, follow it (conf 0.7).
+   273→  • engine.ts:867-878 — `predictStreak`: follows streak for run 3-4.
+   274→  • ai-combined-engine.ts:80-90 — mild trend signal injection (×0.10) when trend strength ≥ 0.55 and !isChanging.
+   275→  • engines/meta-learner.ts:178-189 — 40% of meta score is trend alignment.
+   276→
+   277→VERDICT — Is the system following the trend or betting against it?
+   278→  • For SHORT streaks (3-4): FOLLOWS. predictStreak, predictHot, predictFrequency, trendPrediction all align.
+   279→  • For LONG streaks (≥5): BETS AGAINST. Three independent hardcoded reversals fire (trend-analyzer:212/215, pattern-engine:212/220, engine.ts:877). The system PENALIZES its own confidence on streaks ≥4 (ai-combined-engine.ts:124-128).
+   280→  • After 3 consecutive misses: BETS AGAINST its own last pick (engine.ts:752-755 recovery override), regardless of what the actual trend is.
+   281→  • Real roulette spins are independent (P(continue) = P(break) ≈ 48.6%); the hardcoded switch at streak=5 means the system is systematically wrong on ~50% of long streaks, AND it has lowered confidence on the ones it does follow.
+   282→  • NET: the system is structurally anti-trend for the most predictable-to-detect case (long streaks). This is the single biggest structural issue, confirming Task 1's CRITICAL #6.
+   283→
+   284→================================================================================
+   285→B. SELF-LEARNING / ADAPTIVE LEARNER — IS IT ACTUALLY WORKING OR BROKEN?
+   286→================================================================================
+   287→
+   288→There are THREE separate "learning" subsystems. ALL THREE ARE BROKEN OR DEAD:
+   289→
+   290→------- (B1) The 1592-line adaptive-learner.ts — DEAD CODE IN PRODUCTION -------
+   291→  • Only used by `SimulationEngine` (in-file A/B test) and the UI panel.
+   292→  • Not imported by engine.ts, route.ts, or any prediction-producing code path.
+   293→  • Even if it WERE wired in, it operates on DOZENS (D1/D2/D3), not HIGH/LOW — would need an adapter.
+   294→  • Contains multiple internal bugs that would prevent it from learning even if wired in:
+   295→    - seedPrng (adaptive-learner.ts:198-206) references fields that DO NOT EXIST on ContextVector: `context.currentDozen`, `context.previousDozen`, `context.streakType`, `context.streakLength`, `context.winRate`. All evaluate to `undefined`, `| 0` makes them 0 → most of the seed entropy is lost. The "deterministic PRNG" is reproducible only by accident.
+   296→    - computeBaseScores (line 535-583) uses `fw.emaAccuracy` and `fw.totalEvidence` to compute contribution, NEVER `fw.weight`. But updateFeatureWeights (line 743-765) only updates `fw.weight`. So the entire weight-update system has NO EFFECT on scoring.
+   297→    - boostDozenInContext and penalizeDozenInContext (lines 670-682) take an `amount` param but NEVER USE IT — both just hardcode `ema = ema*0.9 + (1.0 or 0.0)*0.1`. All the carefully computed boost amounts (0.15, 0.05, 0.1×mult, 0.2×mult) are discarded.
+   298→    - handleWin/handleLoss (line 401-475) reward/penalize ALL features extracted from the context, not just the ones that actually contributed. A feature that happened to be present but was irrelevant gets the same reward as the one that drove the decision.
+   299→
+   300→------- (B2) engine.ts internal AdaptiveLearner (engine.ts:384-435) — WIRED IN BUT BROKEN -------
+   301→  This is the learner that actually affects user-visible predictions. Bugs:
+   302→  1. TIME-MISMATCH / LOOK-AHEAD BIAS (engine.ts:537, 559-565): `addSpin` pushes the new color into `recentColors` at line 537, THEN at line 560 calls `adaptive.getContext(this.recentColors, …)` and `adaptive.score(ctx)`. So the context the learner scores INCLUDES the spin it's about to "predict." learn() then compares the learner's pick against `bettable` (the color of the spin already in the context). The learner's `e.low`/`e.high` scores end up tracking "the most recent color tends to be the most recent color" — a tautology. It learns trend-following implicitly (which is fine) but nothing more sophisticated.
+   303→  2. NON-DETERMINISTIC (engine.ts:402-403): `if (Math.random() < this.epsilon)` and `Math.random() < 0.5` for the exploration pick. Same context + same epsilon → different picks on different runs. (Contrast with the dead-code AdaptiveLearner which has a deterministic PRNG.)
+   304→  3. CONTEXT HASH IGNORES gapHigh (engine.ts:391-395): `buildContext` uses only `Math.floor(gapLow / 2)`. "LOW overdue" and "HIGH overdue" look identical to the learner — it can't distinguish the two most important due-bet situations.
+   305→  4. ASYMMETRIC SCORE UPDATES (engine.ts:414-418): `learn()` updates only the picked color's score (e.g., `e.low += 1.1` if pick==='low'). The other color's score is never touched. The learner cannot learn "in this context, HIGH was wrong" — only "LOW was right." Missing the symmetric penalty.
+   306→  5. EPSILON DOESN'T ACCUMULATE (engine.ts:420): `this.epsilon = Math.min(0.15, 0.05 + (pick !== actual ? 0.02 : 0))` — resets to 0.05 on win or 0.07 on loss, never growing past 0.07. The cap of 0.15 is unreachable. The comment "more misses → more exploration" is misleading.
+   307→  6. COLD-START GATE (engine.ts:399): `score()` returns null until `e.total >= 3` for that context. With a context hash that changes every spin (last3 colors + dom + gapLow/2 + misses), most contexts never reach total=3. The learner is silent most of the time.
+   308→  7. FIXED CONFIDENCE 0.62 (engine.ts:706): when the learner does vote, it's always with confidence 0.62 — doesn't reflect the actual learned strength (e.g., e.low=10 vs e.high=0 should be high confidence; e.low=3 vs e.high=2 should be low).
+   309→
+   310→------- (B3) engines/meta-learner.ts — WIRED INTO AI-COMBINED PIPELINE, BUT PARALYZED BY THE SAME-COLOR BUG -------
+   311→  • `recordOutcome` (line 293-338) IS called per (context, engineId, wasCorrect) — but route.ts:370-373 passes the SAME `prevPredColor` for ALL engines, so `wasCorrect` is identical for every engine. The `contextPerformance[ctxKey][engineId]` map accumulates IDENTICAL (wins, total) for all engines → the 10% "context performance" score component (line 216-222) is identical for all engines.
+   312→  • The same bug flows into `engineRegistry.learnAll` (engine-registry.ts:68-75) → each engine's `getStats().last100Accuracy` is identical → the 25% "recent accuracy" score component (meta-learner.ts:191-197) is also identical for all engines.
+   313→  • The 5% F1, 5% streak components are based on each engine's own `getStats()` → also identical (same prevPredColor drives each `learn()` call).
+   314→  • Only the 40% TREND ALIGNMENT + 15% MOMENTUM ALIGNMENT + trend.weightMultiplier provide ANY differentiation — and those are based on each engine's CURRENT prediction (not historical accuracy). So the meta-learner is essentially a "trend alignment voter," not a "best-engine-per-context" learner.
+   315→  • The fix is straightforward (route.ts:370-373): build `enginePredictions` from `engineState.prevEnsembleResult.combined.engineOutputs` (each `eo.color`), which IS available — confirmed in engine-holder.ts:53 and route.ts:347, 353, 466-468.
+   316→  • Dead-code fields in engines/meta-learner.ts:
+   317→    - `currentWeights` (line 33): declared, never written (computeWeights returns recommendedWeights but doesn't store them).
+   318→    - `recentEnginePredictions` (line 37): declared, never written.
+   319→    - `shouldUpdateWeights()` (line 343): never called externally.
+   320→    - `getWeights()` (line 348): never called externally (returns empty map).
+   321→    - `predictionCount` only increments on `recordOutcome` (line 314) — works, but is never used to gate weight updates (no `if shouldUpdateWeights` call site).
+   322→
+   323→------- (B4) engine.ts internal MetaLearner (engine.ts:338-378) — COMPLETELY DEAD -------
+   324→  • The class has a `record(system, win)` method (line 344) but it is NEVER CALLED anywhere in engine.ts. I grepped every `this.meta.` call site — only `weight()`, `best()`, `all()`, `count()`, `serialize()`, `deserialize()`, `reset()` are called. NEVER `record()`.
+   325→  • Result: the `perf` Map is ALWAYS EMPTY.
+   326→  • `weight()` (line 360-364): `if (!e || e.total < 3) return 1.0;` — ALWAYS returns 1.0.
+   327→  • `best()` (line 366): the for-loop at line 354 never runs (empty map) → `bestSystem` stays at the default 'ensemble-fusion'.
+   328→  • So in `weightedVote` (line 799-806), every candidate system is multiplied by 1.0 — every system gets EQUAL WEIGHT in the ensemble vote, regardless of its actual accuracy.
+   329→  • `this.systemWeights` (engine.ts:480) and `this.noiseFilter` (engine.ts:482) are also dead: initialized at line 528, reset at line 972, NEVER UPDATED or READ.
+   330→  • The engine's header comment (line 19) claims "Meta-Learner (picks best-performing system per context)" — this feature is NON-FUNCTIONAL.
+   331→
+   332→------- (B5) confidenceCalibrator.recordOutcome BUG -------
+   333→  • route.ts:382: `confidenceCalibrator.recordOutcome(ensembleResult?.combined.confidence ?? 0.5, isWin);`
+   334→  • At that line, `ensembleResult` is STILL NULL (declared at line 320, assigned at line 393). So `ensembleResult?.combined.confidence ?? 0.5` always evaluates to `0.5`.
+   335→  • The calibrator's `recentConfidences` buffer fills with 0.5 values, and `getStats().avgConfidence` always returns 0.5 (broken diagnostic).
+   336→  • Calibration itself still works (calibrate() takes args directly), but the diagnostic stats shown in the UI are wrong.
+   337→
+   338→VERDICT — Is self-learning actually working or broken?
+   339→  • BROKEN in the engine that produces the user-visible color (engine.ts internal AdaptiveLearner + internal MetaLearner are both non-functional or barely functional due to time-mismatch + never-called record()).
+   340→  • The big 1592-line AdaptiveLearner is dead code in production — only runs in the A/B simulation.
+   341→  • The engines/meta-learner.ts is wired in but paralyzed by the route.ts:370-373 same-color bug — it cannot differentiate engines by historical accuracy.
+   342→  • The user is shown an "AdaptiveLearner" metrics panel and a 10K-spin A/B simulation, both of which run a system that is NOT in the prediction path. Misleading.
+   343→
+   344→================================================================================
+   345→C. META-LEARNER (engines/meta-learner.ts)
+   346→================================================================================
+   347→
+   348→Already covered in (B3). Summary of additional findings:
+   349→  • Context quantization (line 129-135): `entropy:high|med|low` × `streak:long|short|none` × `gap:big|small` × `winRate:high|mid|low` = 3×3×2×3 = 54 possible context keys. Reasonable granularity.
+   350→  • BUT: `gapBucket` uses `Math.max(gapLow, gapHigh) >= 4` — collapses "LOW overdue" and "HIGH overdue" into the same bucket. The meta-learner can't learn that engine X is better in LOW-overdue contexts and engine Y in HIGH-overdue contexts.
+   351→  • Cold-start: each context key needs ≥3 observations per engine before ctxAcc contributes (line 217). With 54 keys × 3 engines × 3 obs = ~486 spins minimum to populate. Plus the same-color bug makes all engines identical anyway.
+   352→  • The DB persistence (line 316-337) upserts 3 rows per spin (one per engine) — fire-and-forget but accumulates DB load. Also persists the same (wins, total) for all engines due to the same-color bug, so even across restarts the contextPerformance map stays undifferentiated.
+   353→  • Trend weight multiplier (line 237-243) is applied multiplicatively AFTER the 40% trend-alignment score component — double-counting trend (Task 1's MINOR #14).
+   354→
+   355→================================================================================
+   356→D. PATTERN ENGINE (pattern-engine.ts)
+   357→================================================================================
+   358→
+   359→Patterns detected (pattern-engine.ts:46-122):
+   360→  1. detectCycle (line 127-144) — cycle-2/3/4/5: predicts first color of cycle repeats. Trend-following within cycle.
+   361→  2. detectAlternating (line 146-161) — last 6 alternate → predict opposite of last. Anti-streak.
+   362→  3. detectMirror (line 163-179) — deterministic `opposite(firstHalf[last])` whenever a mirror window is found. Pure mean-reversion (Task 1's MINOR #16).
+   363→  4. detectRepeatingBlock (line 181-200) — block-2/3/4 repeats → predict block repeats. Trend-following.
+   364→  5. detectStreakPattern (line 202-228) — SAME hardcoded cutoff as trend-analyzer: run <5 follow, ≥5 break. Mean-reversion at streak ≥5.
+   365→  6. detectHarmonic (line 230-251) — every-Nth-spin pattern → predict continuation. Trend-following.
+   366→
+   367→Pattern matching is done on the RIGHT history window: `colors = spins.map(getColor).filter(c => c !== 'green')` (line 49-51), then `colors.slice(-N)`. So it uses the actual wheel color history, not engine WIN/MISS bits. Good (unlike SX).
+   368→
+   369→CRITICAL BUG: `recordPatternOutcome` (line 278-286) is NEVER CALLED anywhere in the codebase (grep-confirmed). So `patternStats` is always empty. The "best pattern" selection (line 100-112) always uses reliability=0.5 for every pattern → selection reduces to `m.confidence × 0.5` → just picks the highest-confidence pattern, ignoring whether that pattern has historically been accurate.
+   370→  • Fix: in route.ts after each spin, call `patternEngine.recordPatternOutcome(prevEns.combined.engineOutputs.find(eo => eo.engineId === 'pattern')?.matchedPattern, wasCorrect)`. Or have `learn()` accept the matchedPattern name and call recordPatternOutcome internally.
+   371→
+   372→Do patterns actually predict better than random? Unknown — without `recordPatternOutcome` being called, we have no data. The system CANNOT learn which patterns are reliable. All patterns are treated as equally reliable (0.5).
+   373→
+   374→================================================================================
+   375→E. CONFIDENCE CALIBRATION (confidence-calibrator.ts)
+   376→================================================================================
+   377→
+   378→  • Calibration is GLOBAL, not per-engine (line 28: `calibrate(originalConfidence, recentAccuracy, windowSize)` — takes a single `recentAccuracy` arg).
+   379→  • At route.ts:397-400, `recentAcc` is computed as the AVERAGE of all engines' `last100Accuracy`. Due to the same-color bug, all engines have identical `last100Accuracy` → recentAcc is just the engine's combined-prediction accuracy.
+   380→  • Calibration effect: if confidence > recentAcc + 0.15 → reduce by 40% of the gap (floor ×0.5). If confidence < recentAcc - 0.10 → increase by 20% of the gap (cap ×1.15). Reasonable.
+   381→  • But: as Task 1 CRITICAL #5 noted, calibration is applied AFTER the ConfidenceGate has already made its BET/WAIT/SKIP decision (route.ts:393 → gate runs with raw conf; route.ts:401-403 → calibrated conf overwrites the displayed value). So the gate uses raw confidence, the user sees calibrated confidence — they can disagree.
+   382→  • Plus the (B5) bug: `recordOutcome` is always called with 0.5 → `getStats()` reports avgConfidence=0.5 always (broken diagnostic, doesn't affect calibration itself).
+   383→  • Calibration is NOT per-engine. A pattern-engine confidence of 0.7 means something different from an XGBoost confidence of 0.7 — but they're calibrated against the same global recentAcc. Should be per-engine calibration.
+   384→
+   385→================================================================================
+   386→ERROR ANALYZER (error-analyzer.ts)
+   387→================================================================================
+   388→
+   389→  • Purely DIAGNOSTIC — generates text explanations ("X engine hurt the most", "Overconfidence detected", etc.).
+   390→  • The "recommendations" it generates (e.g., "Reduce X engine weight by Y%", "Apply confidence calibration") are NEVER APPLIED — they're just text shown in the audit log.
+   391→  • No feedback loop into actual engine weights or thresholds.
+   392→  • Called only on misses (route.ts:348 `if (!isWin && prevEns?.combined)`) → no positive-feedback analysis on wins (the `analyzeWin` method exists at line 152-193 but is never called).
+   393→
+   394→================================================================================
+   395→CONSOLIDATED BUG LIST (file:line — bug — fix)
+   396→================================================================================
+   397→
+   398→NEW BUGS FOUND IN TASK 2 (not already in Task 1):
+   399→
+   400→[T2-CRITICAL #1] src/lib/roulette/adaptive-learner.ts (entire 1592-line file) — DEAD CODE in production. Only used by SimulationEngine + UI panel. The real engine uses its own tiny internal AdaptiveLearner. Fix: either wire the big AdaptiveLearner into the real engine (requires writing a HIGH/LOW adapter — currently it predicts DOZENS), or remove the file and the misleading UI panel that displays its metrics.
+   401→
+   402→[T2-CRITICAL #2] src/lib/roulette/engine.ts:338-378 — internal MetaLearner.record() is NEVER CALLED. perf Map always empty, weight() always returns 1.0, best() always 'ensemble-fusion'. Every prediction system gets EQUAL WEIGHT in the ensemble vote. Fix: in addSpin (around line 525-532), call `this.meta.record(s, wasCorrect)` for each system `s` that contributed to the previous prediction (use `prevSystem1Color/prevSystem2Color/prevSystem3Color` + their `wasCorrect` flags already computed at line 573-575).
+   403→
+   404→[T2-CRITICAL #3] src/lib/roulette/engine.ts:559-565 — AdaptiveLearner TIME-MISMATCH: context is computed AFTER the spin was added to recentColors (line 537), so the learner sees the spin it's "predicting" in its own context. The learner trivially learns "recent color = recent color." Fix: capture the context BEFORE pushing the spin to recentColors (move line 560-564 above line 537), or pass a separate "pre-spin" context to the learner.
+   405→
+   406→[T2-CRITICAL #4] src/lib/roulette/engine.ts:752-755 — RECOVERY OVERRIDE forces `opposite(this.lastPredictedColor)` and ×1.1 confidence after 3 misses. Pure gambler's fallacy — real roulette is memoryless. Fix: remove this override entirely, or replace with `action = 'SKIP'` for 1-2 spins (don't bet during a losing streak).
+   407→
+   408→[T2-MAJOR #5] src/lib/roulette/engine.ts:402-403 — AdaptiveLearner uses `Math.random()` for exploration → non-deterministic. Same context produces different picks across runs. Fix: use a seeded PRNG (the dead-code adaptive-learner.ts has a working mulberry32 implementation at line 211-217 that could be copied).
+   409→
+   410→[T2-MAJOR #6] src/lib/roulette/engine.ts:391-395 — AdaptiveLearner.buildContext ignores `gapHigh`. "LOW overdue" and "HIGH overdue" look identical. Fix: include `g${Math.floor(gapHigh / 2)}` in the context string.
+   411→
+   412→[T2-MAJOR #7] src/lib/roulette/engine.ts:414-418 — AdaptiveLearner.learn updates only the picked color's score; the other color's score is never touched. Asymmetric. Fix: also update the opposite color's score with the inverse delta (e.g., if pick==='low' and was correct: `e.low += 1.1; e.high -= 0.9`; if pick==='low' and was wrong: `e.low -= 0.9; e.high += 1.1`).
+   413→
+   414→[T2-MAJOR #8] src/lib/roulette/engine.ts:420 — AdaptiveLearner.epsilon doesn't accumulate. Resets to 0.05/0.07, cap 0.15 unreachable. Fix: `this.epsilon = Math.min(0.15, this.epsilon + (pick !== actual ? 0.02 : -0.005))` so it grows on consecutive misses.
+   415→
+   416→[T2-MAJOR #9] src/lib/roulette/engine.ts:480, 482, 528, 972 — `systemWeights` and `noiseFilter` are dead code (initialized, reset, never read or updated). Fix: either wire them into the ensemble vote (replace `this.meta.weight(c.source)` calls in weightedVote/pickSystem with `this.systemWeights[c.source]?.ema ?? 1.0`) or delete the fields.
+   417→
+   418→[T2-MAJOR #10] src/lib/engines/pattern-engine.ts:278-286 — `recordPatternOutcome` is NEVER CALLED. `patternStats` always empty, pattern reliability always 0.5, "best pattern" selection reduces to highest confidence. Fix: in route.ts after each spin evaluation, call `patternEngine.recordPatternOutcome(prevEns.combined.engineOutputs.find(eo => eo.engineId === 'pattern')?.matchedPattern, wasCorrect)`. Or have `learn()` accept the matchedPattern name.
+   419→
+   420→[T2-MAJOR #11] src/app/api/roulette/route.ts:382 — `confidenceCalibrator.recordOutcome(ensembleResult?.combined.confidence ?? 0.5, isWin)` — `ensembleResult` is null at this point (declared line 320, assigned line 393). Always passes 0.5. Fix: use `engineState.prevEnsembleResult?.combined.confidence ?? 0.5` instead.
+   421→
+   422→[T2-MAJOR #12] src/lib/engines/meta-learner.ts:33, 37, 343, 348 — `currentWeights`, `recentEnginePredictions`, `shouldUpdateWeights()`, `getWeights()` are all dead code. Fix: either wire `shouldUpdateWeights` into the prediction flow (skip recomputing weights if not needed — perf optimization), or delete the dead fields/methods.
+   423→
+   424→[T2-MINOR #13] src/lib/engines/meta-learner.ts:132 — `gapBucket` collapses gapLow and gapHigh into one bucket via `Math.max(gapLow, gapHigh)`. The meta-learner can't learn that engine X is better in LOW-overdue contexts and engine Y in HIGH-overdue contexts. Fix: use `${gapBucketLow}|${gapBucketHigh}` so the two gaps are tracked separately.
+   425→
+   426→[T2-MINOR #14] src/lib/engines/meta-learner.ts:316-337 — DB upsert fires 3 rows per spin (one per engine), all with identical (wins, total) due to the same-color bug. Wasted DB writes + persisted identical data. Fix: after fixing route.ts:370-373 (per-engine predictions), the persisted data will actually differentiate engines. Also consider batching the upserts (e.g., every 10 spins) to reduce DB load.
+   427→
+   428→[T2-MINOR #15] src/lib/engines/evaluation/error-analyzer.ts — purely diagnostic, no feedback loop. The "Reduce X engine weight by Y%" recommendations are never applied. Fix: feed the recommendations back into meta-learner weight adjustments (e.g., on a miss, actually reduce the worst-hurting engine's weight by 0.05 and increase the best-helping engine's weight by 0.05).
+   429→
+   430→[T2-MINOR #16] src/lib/engines/evaluation/confidence-calibrator.ts — calibration is GLOBAL, not per-engine. A 0.7 confidence from PatternEngine means something different from 0.7 from XGBoost. Fix: maintain per-engine recentConfidences/recentCorrectness buffers, calibrate each engine's confidence against its own historical accuracy.
+   431→
+   432→[T2-MINOR #17] src/lib/roulette/adaptive-learner.ts:198-206 (seedPrng) — references non-existent ContextVector fields (`currentDozen`, `previousDozen`, `streakType`, `streakLength`, `winRate`). All `undefined`, `| 0` makes them 0 → seed entropy lost. Fix: use actual fields (`lastDozen`, `secondLastDozen`, `sameDozenStreak`, `streakDozen`, `d1Freq`/`d2Freq`/`d3Freq`).
+   433→
+   434→[T2-MINOR #18] src/lib/roulette/adaptive-learner.ts:670-682 — `boostDozenInContext` and `penalizeDozenInContext` ignore their `amount` param. All the carefully computed boost amounts (0.15, 0.05, 0.1×mult, 0.2×mult) are discarded. Fix: actually use `amount` (e.g., `stats.ema[d] = stats.ema[d] * (1 - amount) + (isWin ? 1.0 : 0.0) * amount`).
+   435→
+   436→[T2-MINOR #19] src/lib/roulette/adaptive-learner.ts:535-583 (computeBaseScores) — uses `fw.emaAccuracy` and `fw.totalEvidence` for scoring, NEVER `fw.weight`. But updateFeatureWeights (line 743-765) only updates `fw.weight`. The weight-update system has NO EFFECT on scoring. Fix: use `fw.weight` in the contribution formula, or remove the weight updates.
+   437→
+   438→[T2-MINOR #20] src/lib/roulette/engine.ts:706 — AdaptiveLearner vote is always confidence 0.62, regardless of learned strength. Fix: scale confidence by the margin between e.low and e.high (e.g., `0.5 + Math.min(0.4, Math.abs(e.low - e.high) / Math.max(1, e.total))`).
+   439→
+   440→================================================================================
+   441→ANSWERS TO THE TWO SPECIFIC QUESTIONS
+   442→================================================================================
+   443→
+   444→Q1: "Is the system following the trend or betting against it?"
+   445→A: BOTH, with a hardcoded switch at streak length 5.
+   446→   • Streaks 3-4: FOLLOWS (engine.ts:876 predictStreak, trend-analyzer.ts:212/215 trendPrediction, pattern-engine.ts:212 detectStreakPattern, ai-combined-engine.ts:80-90 mild trend boost).
+   447→   • Streaks ≥5: BETS AGAINST (engine.ts:877 predictStreak returns opposite; trend-analyzer.ts:212/215 trendPrediction returns opposite; pattern-engine.ts:220 detectStreakPattern returns opposite). All three reversal rules fire simultaneously.
+   448→   • Streaks ≥4: ai-combined-engine.ts:124-128 PENALIZES confidence (×0.88 for ≥4, ×0.75 for ≥6) — the system is so unsure of its trend-following that it dampens the very confidence it needs to bet.
+   449→   • After 3 consecutive misses: engine.ts:752-755 forces OPPOSITE of last pick (pure anti-trend override, regardless of actual wheel trend).
+   450→   • Evidence: trend-analyzer.ts:212 `trendPrediction = streakLength >= 5 ? 'high' : 'low';` (STREAK_LOW case). engine.ts:877 `return { color: opposite(last), confidence: 0.6 };` (run ≥ 5 case). engine.ts:753 `combinedColor = opposite(this.lastPredictedColor);`.
+   451→   • Real roulette is memoryless: P(5-streak continues) = P(5-streak breaks) ≈ 48.6%. The hardcoded reversal at streak=5 is wrong ~50% of the time, AND the system has lowered confidence on the streaks it does follow. Net edge: negative on long streaks.
+   452→
+   453→Q2: "Is self-learning actually working or is it broken?"
+   454→A: BROKEN in three independent ways.
+   455→   1. The 1592-line adaptive-learner.ts (the "True Self-Learning Engine" advertised in the UI) is DEAD CODE in production — not imported by the real engine. Only runs in the A/B simulation. (Evidence: grep-confirmed; engine.ts uses its own tiny internal AdaptiveLearner at line 384-435.)
+   456→   2. The engine's internal AdaptiveLearner (engine.ts:384-435) IS wired in but has a TIME-MISMATCH bug (line 537 then 560): the context used for learning INCLUDES the spin being "predicted," so it learns "recent color = recent color" — a tautology. It also uses Math.random() (non-deterministic), ignores gapHigh in its context hash, only updates one color's score per outcome, and has an epsilon that doesn't accumulate.
+   457→   3. The engine's internal MetaLearner (engine.ts:338-378) NEVER has its `record()` method called — perf Map always empty, every system weighted 1.0. The "Meta-Learner picks best-performing system per context" feature mentioned in the engine's header comment is NON-FUNCTIONAL. (Evidence: grep-confirmed no `meta.record` call site in engine.ts.)
+   458→   4. The engines/meta-learner.ts (in the AI-Combined pipeline) IS wired in and IS recording outcomes, but route.ts:370-373 passes the SAME `prevPredColor` for all engines → all engines accumulate IDENTICAL (wins, total) → meta-learner can't differentiate engines by historical accuracy. The only differentiation comes from current-spin trend alignment (40%), not from learned performance.
+   459→
+   460→================================================================================
+   461→SUGGESTIONS TO MAKE PREDICTIONS HIT MORE OFTEN (user's main goal)
+   462→================================================================================
+   463→
+   464→Ranked by impact × ease:
+   465→
+   466→1. (HIGH IMPACT, EASY) Remove the streak-break reversal at streak ≥5. In engine.ts:877 change to `return { color: last, confidence: Math.min(0.78, 0.55 + run * 0.05) };` (always follow the streak). Same change in trend-analyzer.ts:212/215 and pattern-engine.ts:212/220. Real roulette is memoryless — follow streaks as far as they go.
+   467→
+   468→2. (HIGH IMPACT, EASY) Remove the RECOVERY OVERRIDE in engine.ts:752-755. Don't force opposite-of-last-pick after 3 misses. Either keep the engine's natural pick, or force `action = 'SKIP'` for 1-2 spins during a losing streak.
+   469→
+   470→3. (HIGH IMPACT, MEDIUM) Fix the engine's internal AdaptiveLearner time-mismatch (engine.ts:537, 559-565). Capture context BEFORE pushing the spin to recentColors. This makes the learner actually predict the NEXT spin instead of the current one.
+   471→
+   472→4. (HIGH IMPACT, MEDIUM) Wire up the engine's internal MetaLearner. In addSpin around line 525-532, call `this.meta.record(systemName, wasCorrect)` for each system that contributed to the previous prediction. Then weightedVote (line 799-806) will actually weight systems by their EMA accuracy instead of 1.0.
+   473→
+   474→5. (HIGH IMPACT, MEDIUM) Fix route.ts:370-373 to pass per-engine predictions (from `engineState.prevEnsembleResult.combined.engineOutputs`) to `finalPredictionEngine.learn()`. Unblocks the AI-Combined pipeline's meta-learner.
+   475→
+   476→6. (HIGH IMPACT, EASY) Wire up `patternEngine.recordPatternOutcome`. After each spin, call it with the matched pattern name and wasCorrect. Then pattern selection will actually learn which patterns are reliable.
+   477→
+   478→7. (MEDIUM IMPACT, EASY) Fix AdaptiveLearner context to include gapHigh (engine.ts:391-395). Lets the learner distinguish LOW-overdue from HIGH-overdue contexts.
+   479→
+   480→8. (MEDIUM IMPACT, EASY) Make AdaptiveLearner epsilon actually accumulate on consecutive misses (engine.ts:420). Cap 0.15 should be reachable after ~5 misses.
+   481→
+   482→9. (MEDIUM IMPACT, EASY) Scale AdaptiveLearner vote confidence by learned strength (engine.ts:706). Replace fixed 0.62 with `0.5 + Math.min(0.4, Math.abs(e.low - e.high) / Math.max(1, e.total))`.
+   483→
+   484→10. (MEDIUM IMPACT, EASY) Fix route.ts:382 to pass the actual previous ensemble confidence (`engineState.prevEnsembleResult?.combined.confidence ?? 0.5`) to `confidenceCalibrator.recordOutcome`. Unblocks calibration diagnostics.
+   485→
+   486→11. (LOW IMPACT, EASY) Delete dead code: `systemWeights` and `noiseFilter` in engine.ts (or wire them up). `currentWeights`, `recentEnginePredictions`, `shouldUpdateWeights`, `getWeights` in engines/meta-learner.ts. Reduces cognitive load for future debugging.
+   487→
+   488→12. (LOW IMPACT, MEDIUM) Either delete the 1592-line adaptive-learner.ts (it's dead code) OR write a HIGH/LOW adapter and wire it into the real engine. Don't leave a misleading "AdaptiveLearner" UI panel showing metrics for a system that isn't running.
+   489→
+   490→13. (LOW IMPACT, EASY) Make confidence calibration per-engine (confidence-calibrator.ts). Maintain per-engine buffers, calibrate each engine's confidence against its own historical accuracy.
+   491→
+   492→14. (LOW IMPACT, EASY) Feed error-analyzer recommendations back into meta-learner weight adjustments. Currently the "Reduce X engine weight by Y%" recommendations are just text — apply them.
+   493→
+   494→================================================================================
+   495→NEXT ACTIONS (recommended order, building on Task 1's list)
+   496→================================================================================
+   497→1. Task 1 Fix #4 (per-engine predictions in learn) — unblocks AI-Combined meta-learner. [CONFIRMED in Task 2: engineState.prevEnsembleResult.combined.engineOutputs is available]
+   498→2. Task 1 Fix #6 (remove/relax streak-break logic) — stop betting against trends.
+   499→3. T2-CRITICAL #2 (wire up engine's internal MetaLearner.record) — actually weight systems by accuracy.
+   500→4. T2-CRITICAL #3 (fix AdaptiveLearner time-mismatch) — make the learner predict the next spin, not the current one.
+   501→5. T2-CRITICAL #4 (remove recovery override) — stop forcing opposite-of-last-pick after 3 misses.
+   502→6. T2-MAJOR #10 (wire up recordPatternOutcome) — let pattern selection learn reliability.
+   503→7. T2-MAJOR #5,6,7,8 (fix AdaptiveLearner internals: seeded PRNG, gapHigh, symmetric scoring, accumulating epsilon).
+   504→8. Task 1 Fix #1 (use ensemble.aiCombined.prediction as AI color in page.tsx:744) — actually leverage the AI-Combined pipeline.
+   505→9. Task 1 Fix #2 + #3 (client respects confidence gate; raise SX threshold) — stop betting on low-confidence signals.
+   506→10. T2-CRITICAL #1 (decide: delete the 1592-line adaptive-learner.ts OR wire it in with a HIGH/LOW adapter) — remove the misleading UI.
+   507→
+   508→Files modified: NONE (research only).
+   509→
